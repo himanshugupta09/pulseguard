@@ -6,10 +6,17 @@ from urllib.parse import urlsplit
 
 import httpx
 
-_IPV6_TRANSITION_NETWORKS = (
+_IPV4_PROTOCOL_ASSIGNMENTS = ip_network("192.0.0.0/24")
+_GLOBAL_PROTOCOL_ANYCAST = {ip_address("192.0.0.9"), ip_address("192.0.0.10")}
+
+# Older Python releases classify some of these IANA special-use blocks as global.
+_BLOCKED_SPECIAL_NETWORKS = (
+    ip_network("192.88.99.0/24"),
     ip_network("64:ff9b::/96"),
     ip_network("64:ff9b:1::/48"),
     ip_network("2002::/16"),
+    ip_network("3fff::/20"),
+    ip_network("5f00::/16"),
 )
 
 
@@ -33,12 +40,19 @@ def _public_address(value: str) -> IPv4Address | IPv6Address:
     if isinstance(address, IPv6Address):
         if address.scope_id or address.is_site_local:
             raise ProbeTargetError("blocked_destination")
-        if any(address in network for network in _IPV6_TRANSITION_NETWORKS):
-            raise ProbeTargetError("blocked_destination")
         if address.ipv4_mapped is not None:
             address = address.ipv4_mapped
 
-    if not address.is_global or address.is_multicast or address.is_reserved:
+    if (
+        not address.is_global
+        or address.is_multicast
+        or address.is_reserved
+        or (
+            address in _IPV4_PROTOCOL_ASSIGNMENTS
+            and address not in _GLOBAL_PROTOCOL_ANYCAST
+        )
+        or any(address in network for network in _BLOCKED_SPECIAL_NETWORKS)
+    ):
         raise ProbeTargetError("blocked_destination")
     return address
 

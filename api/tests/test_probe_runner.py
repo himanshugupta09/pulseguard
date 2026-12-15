@@ -138,6 +138,12 @@ async def test_pins_public_ipv6_and_preserves_original_host(dns):
     assert target.host_header == "probe.example:8443"
 
 
+@pytest.mark.parametrize("address", ["192.0.0.9", "192.0.0.10"])
+async def test_allows_globally_reachable_protocol_anycast(address):
+    target = await validate_probe_url(f"https://{address}")
+    assert target.url.host == address
+
+
 async def test_default_transport_uses_pinned_tcp_address_and_verifies_tls_hostname(
     database, monkeypatch
 ):
@@ -268,12 +274,17 @@ async def test_502_timeout_and_recovery_update_one_incident(database):
         "http://224.0.0.1",
         "http://240.0.0.1",
         "http://100.64.0.1",
+        "http://192.0.0.8",
+        "http://192.0.0.200",
+        "http://192.88.99.1",
         "http://[::1]",
         "http://[fc00::1]",
         "http://[fe80::1]",
         "http://[::ffff:10.0.0.1]",
         "http://[ff02::1]",
         "http://[2001:db8::1]",
+        "http://[3fff::1]",
+        "http://[5f00::1]",
         "http://LOCALHOST./",
         "ftp://probe.example",
         "https://name:password@probe.example",
