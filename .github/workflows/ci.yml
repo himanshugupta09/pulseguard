@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: api
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: pulseguard_ci
+          POSTGRES_USER: pulseguard_ci
+          POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U pulseguard_ci -d pulseguard_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: api/pyproject.toml
+      - name: Install API and test dependencies
+        run: python -m pip install '.[test]'
+      - name: Lint API
+        run: ruff check .
+      - name: Apply migrations to fresh PostgreSQL
+        env:
+          DATABASE_URL: postgresql+asyncpg://pulseguard_ci:ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:5432/pulseguard_ci
+        run: alembic upgrade head
+      - name: Run backend tests
+        run: pytest -v
+
+  mobile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install client dependencies
+        run: npm ci
+      - name: Check TypeScript
+        run: npx tsc --noEmit
+      - name: Export Expo Web
+        env:
+          EXPO_OFFLINE: "1"
+        run: npx expo export --platform web

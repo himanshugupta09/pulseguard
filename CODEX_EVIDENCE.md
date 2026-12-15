@@ -1,14 +1,21 @@
 # PulseGuard lifecycle evidence
 
-Record the task or PR, commit SHA, model, reasoning effort, selection rationale, and verification output for each stage. Use `Pending` for work that has yet to start.
+Commit references come from `git log --oneline`. Milestone 5 entries marked working tree cite their parent, `ab143ce`. The release and CI changes will receive their own SHA when committed. Reasoning effort was unavailable in the session metadata.
 
 | Stage | Task/PR | Commit SHA | Model Used | Reasoning Effort | Why Chosen | Verification Output |
 | --- | --- | --- | --- | --- | --- | --- |
-| Understand | Phase 1 repository inspection and requirements capture | Pending Commit #1 | Codex (GPT-6) | Unavailable | Used the session model to confirm the starting state and capture the requested phase scope. | `git status --short --branch` showed an unborn `main`. A recursive inspection confirmed empty `api/`, `mobile/`, and `docs/` directories. |
-| Plan | Phase 1 governance, architecture, and evidence log | Pending Commit #1 | Codex (GPT-6) | Unavailable | Used the session model to reconcile the planned schema, contract behavior, and API before implementation. | Passed requirement coverage, Markdown table and whitespace checks, and lifecycle stage order. Git inventory listed only the three requested Markdown files. |
-| Build | Pending | — | — | — | — | — |
-| Test | Pending | — | — | — | — | — |
-| Review | Pending | — | — | — | — | — |
-| Document | Pending | — | — | — | — | — |
-| Ship | Pending | — | — | — | — | — |
-| Automate | Pending | — | — | — | — | — |
+| Understand | Phase 1 repository inspection and requirements capture | `9332f75` | Codex (GPT-6) | Unavailable | Establish the initial repository state and confirm the milestone scope. | `git status --short --branch` showed an unborn `main`. Recursive inspection found empty `api/`, `mobile/`, and `docs/` directories. |
+| Plan | Repository governance, architecture, and lifecycle plan | `9332f75` | Codex (GPT-6) | Unavailable | Reconcile the planned schema, contract behavior, API, and build order before implementation. | Passed requirement coverage, Markdown table and whitespace checks, and lifecycle stage order. |
+| Build | Backend scaffold, probe engine, v1 API, and Expo client | `fa64477`, `373b187`, `b74ff22`, `a50cbf7` | Codex (GPT-6) | Unavailable | Implement the probe lifecycle end to end, then connect Android and Web to the same API. | Backend service tests reached 57 passing cases. Adding the route integration suite brought the total to 70. Expo TypeScript, Web export, and Android JavaScript export passed. |
+| Test | Review regressions and Milestone 5 local checks | `ab143ce` | Codex (GPT-6) | Unavailable | Exercise the risky paths with mocked upstreams and verify the release migration on a fresh database. | Review reproduced 18 failures before the fixes and finished with 91 passing cases. Milestone 5 ran `ruff check .` and `pytest -v` with 91 passed in 8.16s. A fresh PostgreSQL 18.4 database reached Alembic revision `0001`. Node 22.24.0 passed `npm ci`, `npx tsc --noEmit`, and the Web export. |
+| Review | Security, reliability, and edge-case review | `ab143ce` | Codex (GPT-6) | Unavailable | Verify destination validation, ownership, failure handling, and session behavior before release. | Added 21 backend cases, including the 18 reproduced failures. Browser checks confirmed invalid contract JSON stays local and both local expiry and an HTTP 401 return users to sign-in. The findings are recorded below. |
+| Document | Architecture, security behavior, and submission guide | `9332f75`, `ab143ce` and Milestone 5 working tree | Codex (GPT-6) | Unavailable | Record the API rules and give evaluators local setup, deployment, and demo entry points. | [README](README.md) includes the architecture diagram, local commands, release placeholders, and two screenshots from the local Expo Web demo. |
+| Ship | API container and Android release profiles | Working tree on `ab143ce` | Codex (GPT-6) | Unavailable | Package the API for Northflank and Docker Spaces and provide both Android release formats. | Built the Linux API image and verified startup as UID 1000, revision `0001` in fresh PostgreSQL, and the authenticated two-monitor demo on both ports `8000` and `7860`. Validated EAS JSON for the preview APK and production AAB. Hosted deployment, signed binaries, and release URLs are pending. |
+| Automate | Parallel backend and mobile GitHub Actions jobs | Working tree on `ab143ce` | Codex (GPT-6) | Unavailable | Verify migrations, tests, and the Web build independently on pushes and pull requests to `main`. | Parsed all repository workflow YAML and passed `actionlint` 1.7.12. Ran both jobs' commands locally with fresh PostgreSQL 18.4 and a clean Node 22.24.0 dependency install. The hosted workflow run is pending. |
+
+## Review regressions
+
+- **Probe safety and reliability** Reject ambiguous URL separators, preserve redirect status without parsing malformed `Location` headers, and recheck DNS before connecting. Bound stored drift diagnostics and keep recovery timestamps at or after incident opening. HTML 502 handling, mapped private addresses, and body limits were also verified.
+- **Authentication and isolation** Reject blank JWT keys and short cron secrets, require longer passwords for new accounts, throttle login and account creation, and constrain demo probes to sample URLs. Cross-user endpoint, check, and incident access remained owner-scoped.
+- **API boundaries** Limit API request bodies, including behind a proxy prefix, apply `Cache-Control: no-store`, normalize CORS origins, and preserve CORS headers on server errors. Defer cron backlogs across invocations and reject pagination timestamps that overflow UTC.
+- **Mobile, Web, and dependencies** Validate contract descriptors in the editor, expire sessions locally and on authenticated `401`s, scope stored sessions to the API origin, synchronize browser tabs, and use SecureStore on Android. Validate API origins and use a patched `minimatch` under Expo fingerprinting.
