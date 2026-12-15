@@ -1,7 +1,7 @@
 import asyncio
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import perf_counter_ns
@@ -9,71 +9,21 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
-from sqlalchemy import (
-    JSON,
-    Boolean,
-    DateTime,
-    Integer,
-    String,
-    Uuid,
-    column,
-    select,
-    table,
-)
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from ..core.database import check_runs as _runs
+from ..core.database import endpoints as _endpoints
+from ..core.database import incidents as _incidents
+from ..core.database import utc_timestamp
 from .contract_diff import MAX_CONTRACT_DEPTH, DriftIssue, compare_contract
 from .url_guard import ProbeTargetError, validate_probe_url
 
 _MAX_DIFFERENCES = 100
-_TIMESTAMP = DateTime(timezone=True)
-_JSON_DOCUMENT = JSON().with_variant(JSONB(), "postgresql")
-
-# Query-only definitions for the tables owned by Alembic.
-_endpoints = table(
-    "monitored_endpoints",
-    column("id", Uuid()),
-    column("url", String()),
-    column("expected_status", Integer()),
-    column("body_contract", _JSON_DOCUMENT),
-    column("strict_mode", Boolean()),
-    column("interval_seconds", Integer()),
-    column("enabled", Boolean()),
-    column("next_due_at", _TIMESTAMP),
-    column("lease_token", Uuid()),
-    column("lease_expires_at", _TIMESTAMP),
-    column("archived_at", _TIMESTAMP),
-)
-_runs = table(
-    "check_runs",
-    column("id", Uuid()),
-    column("endpoint_id", Uuid()),
-    column("trigger", String()),
-    column("started_at", _TIMESTAMP),
-    column("finished_at", _TIMESTAMP),
-    column("duration_ms", Integer()),
-    column("expected_status", Integer()),
-    column("observed_status", Integer()),
-    column("outcome", String()),
-    column("differences", _JSON_DOCUMENT),
-    column("diff_truncated", Boolean()),
-    column("error_code", String()),
-)
-_incidents = table(
-    "incidents",
-    column("id", Uuid()),
-    column("endpoint_id", Uuid()),
-    column("opened_by_check_run_id", Uuid()),
-    column("last_failed_check_run_id", Uuid()),
-    column("resolved_by_check_run_id", Uuid()),
-    column("opened_at", _TIMESTAMP),
-    column("resolved_at", _TIMESTAMP),
-    column("resolution_reason", String()),
-)
 
 type Trigger = Literal["manual", "scheduled"]
 type Outcome = Literal["passed", "contract_failed", "probe_error"]
+type IncidentTransition = Literal["opened", "resolved"]
 
 
 class ProbeUnavailable(RuntimeError):
@@ -98,6 +48,7 @@ class CheckRun:
     differences: list[DriftIssue]
     diff_truncated: bool
     error_code: str | None
+    incident_transition: IncidentTransition | None = None
 
 
 @dataclass(frozen=True)
@@ -151,11 +102,6 @@ def _check_depth(value: Any, depth: int) -> None:
         _check_depth(child, depth + 1)
 
 
-def _with_timezone(timestamp: datetime) -> datetime:
-    # In-memory SQLite returns naive UTC timestamps. PostgreSQL returns aware values.
-    return timestamp.replace(tzinfo=UTC) if timestamp.tzinfo is None else timestamp
-
-
 class ProbeRunner:
     def __init__(
         self,
@@ -177,8 +123,8 @@ class ProbeRunner:
     async def run(self, endpoint_id: UUID, *, trigger: Trigger = "manual") -> CheckRun:
         reservation = await self._reserve(endpoint_id, trigger)
         run = await self._probe(reservation, trigger)
-        await self._finalize(reservation, run)
-        return run
+        transition = await self._finalize(reservation, run)
+        return replace(run, incident_transition=transition)
 
     async def _reserve(self, endpoint_id: UUID, trigger: Trigger) -> _Reservation:
         async with self._database.begin() as connection:
@@ -199,11 +145,11 @@ class ProbeRunner:
 
             now = datetime.now(UTC)
             expires_at = row.lease_expires_at
-            if expires_at is not None and _with_timezone(expires_at) > now:
+            if expires_at is not None and utc_timestamp(expires_at) > now:
                 raise ProbeUnavailable("busy")
             due_at = row.next_due_at
             if trigger == "scheduled" and (
-                due_at is None or _with_timezone(due_at) > now
+                due_at is None or utc_timestamp(due_at) > now
             ):
                 raise ProbeUnavailable("not_due")
 
@@ -324,7 +270,9 @@ class ProbeRunner:
             return [DriftIssue("invalid_json", "")], None
         return compare_contract(contract, payload, strict, limit=limit), None
 
-    async def _finalize(self, reservation: _Reservation, run: CheckRun) -> None:
+    async def _finalize(
+        self, reservation: _Reservation, run: CheckRun
+    ) -> IncidentTransition | None:
         async with self._database.begin() as connection:
             release = (
                 _endpoints.update()
@@ -346,15 +294,18 @@ class ProbeRunner:
                 raise ProbeUnavailable("stale")
 
             values = asdict(run)
+            del values["incident_transition"]
             values["differences"] = [
                 {key: value for key, value in difference.items() if value is not None}
                 for difference in values["differences"]
             ]
             await connection.execute(_runs.insert().values(**values))
-            await _update_incident(connection, run)
+            return await _update_incident(connection, run)
 
 
-async def _update_incident(connection: AsyncConnection, run: CheckRun) -> None:
+async def _update_incident(
+    connection: AsyncConnection, run: CheckRun
+) -> IncidentTransition | None:
     incident_id = (
         await connection.execute(
             select(_incidents.c.id).where(
@@ -374,15 +325,18 @@ async def _update_incident(connection: AsyncConnection, run: CheckRun) -> None:
                     opened_at=run.finished_at,
                 )
             )
-        return
+            return "opened"
+        return None
 
     update_incident = _incidents.update().where(_incidents.c.id == incident_id)
     if run.outcome == "passed":
-        update_incident = update_incident.values(
-            resolved_by_check_run_id=run.id,
-            resolved_at=run.finished_at,
-            resolution_reason="recovered",
+        await connection.execute(
+            update_incident.values(
+                resolved_by_check_run_id=run.id,
+                resolved_at=run.finished_at,
+                resolution_reason="recovered",
+            )
         )
-    else:
-        update_incident = update_incident.values(last_failed_check_run_id=run.id)
-    await connection.execute(update_incident)
+        return "resolved"
+    await connection.execute(update_incident.values(last_failed_check_run_id=run.id))
+    return None

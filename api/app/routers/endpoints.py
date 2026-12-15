@@ -1,0 +1,255 @@
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from sqlalchemy import case, select
+from sqlalchemy.engine import RowMapping
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from ..core.database import check_runs, endpoints, incidents, utc_timestamp
+from ..core.pagination import PageCursor, PageLimit, load_page
+from ..core.security import CurrentUser, Database
+from ..schemas import (
+    CheckRunRequest,
+    CheckRunResponse,
+    EndpointCreate,
+    EndpointPatch,
+    EndpointResponse,
+    Page,
+    validate_status_contract,
+)
+from ..services.probe_runner import ProbeUnavailable
+from ..services.url_guard import ProbeTargetError
+
+router = APIRouter(prefix="/endpoints", tags=["endpoints"])
+checks_router = APIRouter(prefix="/checks", tags=["checks"])
+
+
+async def _owned_endpoint(
+    connection: AsyncConnection,
+    endpoint_id: UUID,
+    user_id: UUID,
+    *,
+    archived: bool = False,
+    lock: bool = False,
+) -> RowMapping:
+    query = select(endpoints).where(
+        endpoints.c.id == endpoint_id, endpoints.c.user_id == user_id
+    )
+    if not archived:
+        query = query.where(endpoints.c.archived_at.is_(None))
+    if lock:
+        query = query.with_for_update()
+    row = (await connection.execute(query)).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(404, "Endpoint not found")
+    return row
+
+
+def _require_idle(endpoint: RowMapping, now: datetime) -> None:
+    if (
+        endpoint.lease_expires_at is not None
+        and utc_timestamp(endpoint.lease_expires_at) > now
+    ):
+        raise HTTPException(409, "Endpoint has an active probe")
+
+
+async def _check_url(payload: EndpointCreate | EndpointPatch) -> None:
+    try:
+        await payload.validate_url()
+    except (ProbeTargetError, TimeoutError) as exc:
+        raise HTTPException(
+            422, "URL must resolve to an allowed public HTTP or HTTPS destination"
+        ) from exc
+
+
+@router.post("", status_code=201, response_model=EndpointResponse)
+async def create_endpoint(
+    payload: EndpointCreate, user: CurrentUser, database: Database
+):
+    await _check_url(payload)
+    now = datetime.now(UTC)
+    async with database.begin() as connection:
+        result = await connection.execute(
+            endpoints.insert()
+            .values(
+                **payload.model_dump(mode="json"),
+                id=uuid4(),
+                user_id=user.id,
+                next_due_at=now if payload.enabled else None,
+                created_at=now,
+                updated_at=now,
+            )
+            .returning(endpoints)
+        )
+        return result.mappings().one()
+
+
+@router.get("", response_model=Page[EndpointResponse])
+async def list_endpoints(
+    user: CurrentUser,
+    database: Database,
+    limit: PageLimit = 25,
+    cursor: PageCursor = None,
+):
+    query = select(endpoints).where(
+        endpoints.c.user_id == user.id, endpoints.c.archived_at.is_(None)
+    )
+    return await load_page(
+        database, query, endpoints.c.created_at, endpoints.c.id, limit, cursor
+    )
+
+
+@router.get("/{endpoint_id}", response_model=EndpointResponse)
+async def get_endpoint(endpoint_id: UUID, user: CurrentUser, database: Database):
+    async with database.connect() as connection:
+        return await _owned_endpoint(connection, endpoint_id, user.id)
+
+
+@router.patch("/{endpoint_id}", response_model=EndpointResponse)
+async def update_endpoint(
+    endpoint_id: UUID, payload: EndpointPatch, user: CurrentUser, database: Database
+):
+    if payload.url is not None:
+        async with database.connect() as connection:
+            await _owned_endpoint(connection, endpoint_id, user.id)
+        await _check_url(payload)
+
+    changes = payload.model_dump(mode="json", exclude_unset=True)
+    async with database.begin() as connection:
+        endpoint = await _owned_endpoint(connection, endpoint_id, user.id, lock=True)
+        if not changes:
+            return endpoint
+        now = datetime.now(UTC)
+        _require_idle(endpoint, now)
+        try:
+            validate_status_contract(
+                changes.get("expected_status", endpoint.expected_status),
+                changes.get("body_contract", endpoint.body_contract),
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        if not changes.get("enabled", endpoint.enabled):
+            changes["next_due_at"] = None
+        elif not endpoint.enabled:
+            changes["next_due_at"] = now
+        elif (
+            "interval_seconds" in changes
+            and changes["interval_seconds"] != endpoint.interval_seconds
+        ):
+            changes["next_due_at"] = now + timedelta(
+                seconds=changes["interval_seconds"]
+            )
+        result = await connection.execute(
+            endpoints.update()
+            .where(endpoints.c.id == endpoint_id)
+            .values(
+                **changes,
+                updated_at=now,
+            )
+            .returning(endpoints)
+        )
+        return result.mappings().one()
+
+
+@router.delete("/{endpoint_id}", status_code=204)
+async def archive_endpoint(
+    endpoint_id: UUID, user: CurrentUser, database: Database
+) -> Response:
+    async with database.begin() as connection:
+        endpoint = await _owned_endpoint(
+            connection, endpoint_id, user.id, archived=True, lock=True
+        )
+        if endpoint.archived_at is None:
+            now = datetime.now(UTC)
+            _require_idle(endpoint, now)
+            await connection.execute(
+                endpoints.update()
+                .where(endpoints.c.id == endpoint_id)
+                .values(
+                    enabled=False,
+                    archived_at=now,
+                    next_due_at=None,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    updated_at=now,
+                )
+            )
+            await connection.execute(
+                incidents.update()
+                .where(
+                    incidents.c.endpoint_id == endpoint_id,
+                    incidents.c.resolved_at.is_(None),
+                )
+                .values(
+                    resolved_at=case(
+                        (incidents.c.opened_at > now, incidents.c.opened_at), else_=now
+                    ),
+                    resolution_reason="endpoint_archived",
+                )
+            )
+    return Response(status_code=204)
+
+
+async def _manual_check(
+    endpoint_id: UUID, user_id: UUID, database: AsyncEngine, request: Request
+):
+    async with database.connect() as connection:
+        await _owned_endpoint(connection, endpoint_id, user_id)
+    try:
+        return await request.app.state.probe_runner.run(endpoint_id)
+    except ProbeUnavailable as exc:
+        if exc.code == "not_found":
+            raise HTTPException(404, "Endpoint not found") from exc
+        raise HTTPException(
+            409, "Endpoint is paused or a probe is in progress"
+        ) from exc
+
+
+@router.post("/{endpoint_id}/check", status_code=201, response_model=CheckRunResponse)
+async def run_endpoint_check(
+    endpoint_id: UUID, user: CurrentUser, database: Database, request: Request
+):
+    return await _manual_check(endpoint_id, user.id, database, request)
+
+
+@checks_router.post("/run", status_code=201, response_model=CheckRunResponse)
+async def run_check(
+    payload: CheckRunRequest, user: CurrentUser, database: Database, request: Request
+):
+    return await _manual_check(payload.endpoint_id, user.id, database, request)
+
+
+@router.get("/{endpoint_id}/checks", response_model=Page[CheckRunResponse])
+@checks_router.get("", response_model=Page[CheckRunResponse])
+async def list_checks(
+    endpoint_id: UUID,
+    user: CurrentUser,
+    database: Database,
+    limit: PageLimit = 25,
+    cursor: PageCursor = None,
+):
+    async with database.connect() as connection:
+        await _owned_endpoint(connection, endpoint_id, user.id, archived=True)
+    query = select(check_runs).where(check_runs.c.endpoint_id == endpoint_id)
+    return await load_page(
+        database, query, check_runs.c.finished_at, check_runs.c.id, limit, cursor
+    )
+
+
+@checks_router.get("/{run_id}", response_model=CheckRunResponse)
+async def get_check(run_id: UUID, user: CurrentUser, database: Database):
+    query = (
+        select(check_runs)
+        .join(endpoints, endpoints.c.id == check_runs.c.endpoint_id)
+        .where(
+            check_runs.c.id == run_id,
+            endpoints.c.user_id == user.id,
+        )
+    )
+    async with database.connect() as connection:
+        row = (await connection.execute(query)).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(404, "Check run not found")
+    return row

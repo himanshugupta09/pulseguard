@@ -7,9 +7,15 @@ name = "pulseguard-api"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.14,<2",
+    "argon2-cffi>=23.1,<26",
     "asyncpg>=0.30,<1",
+    "fastapi>=0.115,<1",
     "httpx>=0.28.1,<0.29",
+    "pydantic[email]>=2.10,<3",
+    "PyJWT>=2.10,<3",
     "sqlalchemy[asyncio]>=2.0,<2.1",
+    "uvicorn>=0.34,<1",
 ]
 
 [project.optional-dependencies]
@@ -27,3 +33,6 @@ include = ["app*"]
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.ruff.lint.isort]
+known-third-party = ["alembic"]

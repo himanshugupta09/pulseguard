@@ -69,9 +69,9 @@ Index `(endpoint_id, finished_at DESC, id DESC)` for check history. Add a unique
 | `resolved_by_check_run_id` | `uuid`, nullable | Passing run that resolved the incident, if applicable. |
 | `opened_at` | `timestamptz` | Completion time of the first failing run. |
 | `resolved_at` | `timestamptz`, nullable | Resolution time. SQL `NULL` means open. |
-| `resolution_reason` | `text`, nullable | `recovered` for a passing check or `endpoint_archived` on archive. SQL `NULL` while open. |
+| `resolution_reason` | `text`, nullable | `recovered` for a passing check, `endpoint_archived` on archive, or `manual` for an owner resolution. SQL `NULL` while open. |
 
-Use composite foreign keys `(endpoint_id, <check_run_id>)` to `check_runs(endpoint_id, id)` for all three run references. Index `(endpoint_id, opened_at DESC, id DESC)` for history. A partial unique index on `endpoint_id` where `resolved_at IS NULL` enforces one open incident per endpoint. Require a resolution timestamp and reason together. A recovery requires a resolving run ID, and archiving leaves it empty.
+Use composite foreign keys `(endpoint_id, <check_run_id>)` to `check_runs(endpoint_id, id)` for all three run references. Index `(endpoint_id, opened_at DESC, id DESC)` for history. A partial unique index on `endpoint_id` where `resolved_at IS NULL` enforces one open incident per endpoint. Require a resolution timestamp and reason together. A recovery requires a resolving run ID. Archiving and manual resolution leave it empty.
 
 ## Recursive JSON contract diff
 
@@ -90,7 +90,7 @@ Return `passed` when the completed probe satisfies the status and body contract.
 ## Check execution and incident lifecycle
 
 - Use GET probes with a bounded total deadline and a streamed response size limit for body checks. Accept public HTTP and HTTPS targets. Reject URL credentials, fragments, and blocked addresses. Validate destination addresses again on each probe, covering IPv4 and IPv6 DNS results. Connect to a validated address while preserving the original hostname for HTTP and TLS verification. Disable redirect following. [OWASP SSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
-- Mark new or re-enabled endpoints immediately due. Clear `next_due_at` on pause, and set it to the current time plus the new interval when an enabled endpoint's interval changes. Cron selects enabled, unarchived endpoints due at the start of the invocation, oldest due first, with server-side limits on batch size and concurrency.
+- Mark new or re-enabled endpoints immediately due. Clear `next_due_at` on pause, and set it to the current time plus the new interval when an enabled endpoint's interval changes. Cron scans enabled, unarchived endpoints due at the start of the invocation in bounded pages, oldest due first, and runs one probe at a time. Demo endpoints are available for manual checks.
 - Reserve an endpoint under a row lock in a short transaction. Cron skips locked rows and active leases. A manual check for an endpoint with an active lease returns `409`. Use a lease longer than the probe deadline and release the row lock before network I/O. Finalization locks the row again and verifies ownership of the lease. Expired reservations can be reclaimed, and stale workers discard their results. An interrupted scheduled probe remains due for retry.
 - Finalize the run, update incident state, and release the lease in one transaction. A scheduled completion sets `next_due_at` to its completion time plus `interval_seconds`. A manual run leaves the schedule as it was. Configuration changes and archive requests return `409` while the endpoint has an active lease.
 - The first `contract_failed` or `probe_error` run opens an incident. Further failures update the same incident's latest failed run. The first passing run resolves it. Pausing an endpoint preserves its incident state. Archiving resolves an open incident with `endpoint_archived` and retains check and incident history.
@@ -104,21 +104,27 @@ Requests and responses use JSON except empty responses. Registration and login a
 | `POST /api/v1/auth/register` | Create a user. Return `201` with `id`, `email`, and `created_at`, or `409` for an existing email. |
 | `POST /api/v1/auth/login` | Return `200` with the bearer token or `401` for invalid credentials. |
 | `GET /api/v1/auth/me` | Return `200` with the authenticated user's public account fields. |
+| `POST /api/v1/auth/demo` | Return a bearer token for an isolated demo account with two sample endpoints. An existing demo bearer token resumes the same account. |
 | `GET /api/v1/endpoints` | Return `200` with a paginated list of the owner's unarchived endpoints, newest first. |
 | `POST /api/v1/endpoints` | Accept `name`, `url`, `expected_status`, and optional `body_contract`, `strict_mode`, `interval_seconds`, and `enabled`. Return `201` with the endpoint. |
 | `GET /api/v1/endpoints/{endpoint_id}` | Return `200` with the endpoint configuration and schedule, or `404` if archived. |
 | `PATCH /api/v1/endpoints/{endpoint_id}` | Accept a subset of creation fields. An explicit `body_contract: null` switches to status-only checking. Return `200` with the updated endpoint. |
 | `DELETE /api/v1/endpoints/{endpoint_id}` | Archive the endpoint and return `204`. Repeating an archive for the same owned endpoint returns `204`. |
+| `POST /api/v1/endpoints/{endpoint_id}/check` | Run the same manual check as `POST /api/v1/checks/run`, using the path ID. |
+| `GET /api/v1/endpoints/{endpoint_id}/checks` | Return the endpoint's paginated check history. |
 | `POST /api/v1/checks/run` | Accept `endpoint_id`. Run one bounded probe and return `201` with the recorded run, including failed outcomes. Return `409` for a paused or busy endpoint and `404` for an archived one. |
 | `GET /api/v1/checks` | Require `endpoint_id`. Return `200` with paginated runs ordered by completion time, newest first. |
 | `GET /api/v1/checks/{check_run_id}` | Return `200` with run details and contract differences. |
-| `GET /api/v1/incidents` | Require `endpoint_id` and accept an optional `status` of `open` or `resolved`. Return `200` with paginated incidents ordered by opening time, newest first. |
+| `GET /api/v1/incidents` | Accept optional `endpoint_id` and `status` filters. `status` is `open` or `resolved`. Return `200` with paginated incidents ordered by opening time, newest first. |
 | `GET /api/v1/incidents/{incident_id}` | Return `200` with incident state and related check run IDs. |
-| `POST /api/v1/cron/run-due` | Require `X-Cron-Secret`. Accept no request body. Run one bounded batch and return `200` with `completed_count`, including failed probes. |
+| `POST /api/v1/incidents/{incident_id}/resolve` | Resolve an open incident as `manual`. Return `200` with the incident. Repeating the request returns the existing resolution. |
+| `POST /api/v1/cron/run-due` | Require `X-Cron-Secret`. Accept no request body. Return `200` with `checked`, `passed`, `failed`, `incidents_opened`, and `incidents_resolved`, plus `completed_count` as an alias of `checked`. |
 
 List routes accept `limit` (default 25, maximum 100) and an opaque `cursor`. Return `items` and `next_cursor`, with `null` at the end. Break timestamp ties with descending UUID order. Check and incident history remains owner-accessible for archived endpoints. Keep password hashes and internal lease fields out of API responses.
 
-The cron route uses a server-configured `X-Cron-Secret` distinct from user credentials. Require a nonempty configured secret and compare in constant time. Return `401` for a missing or invalid header and `503` if the server has no configured secret. Keep the secret out of logs and client builds.
+Configure the PostgreSQL connection with `DATABASE_URL` and apply `alembic upgrade head` before serving requests. Configure HS256 signing with a server-side `JWT_SECRET` of at least 32 bytes. For cross-origin browser requests, set `CORS_ORIGINS` to the comma-separated client origins.
+
+The cron route compares `X-Cron-Secret` in constant time against `CRON_SECRET`, which must be nonempty and distinct from `JWT_SECRET`. Return `401` for a missing or invalid header and `503` if the server secret is missing or reused for JWT signing. Keep credentials and both secrets out of logs and client builds.
 
 ## Build order
 
