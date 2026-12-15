@@ -1,0 +1,88 @@
+import math
+from collections.abc import Iterator
+from dataclasses import dataclass
+from decimal import Decimal
+from itertools import islice
+from typing import Any
+
+MAX_CONTRACT_DEPTH = 64
+
+
+@dataclass(frozen=True)
+class DriftIssue:
+    code: str
+    path: str
+    expected: str | int | None = None
+    actual: str | int | None = None
+
+
+def compare_contract(
+    expected_schema: dict,
+    actual_payload: Any,
+    strict: bool = False,
+    *,
+    limit: int | None = None,
+) -> list[DriftIssue]:
+    """Compare a stored contract descriptor with a JSON value in traversal order."""
+    issues = _compare(expected_schema, actual_payload, strict, "", 0)
+    return list(issues if limit is None else islice(issues, limit))
+
+
+def _json_type(value: Any) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, float) and math.isfinite(value):
+        return "integer" if value.is_integer() else "number"
+    if isinstance(value, Decimal) and value.is_finite():
+        return "integer" if value == value.to_integral_value() else "number"
+    return "non_json"
+
+
+def _pointer(path: str, key: str) -> str:
+    return f"{path}/{key.replace('~', '~0').replace('/', '~1')}"
+
+
+def _compare(
+    schema: dict, value: Any, strict: bool, path: str, depth: int
+) -> Iterator[DriftIssue]:
+    if depth > MAX_CONTRACT_DEPTH:
+        raise ValueError("Contract nesting exceeds the supported depth")
+
+    expected = schema["type"]
+    if value is None:
+        if not schema.get("nullable", False):
+            yield DriftIssue("nullability_violation", path, expected, "null")
+        return
+
+    actual = _json_type(value)
+    if actual != expected and (expected, actual) != ("number", "integer"):
+        yield DriftIssue("type_mismatch", path, expected, actual)
+        return
+
+    if expected == "object":
+        properties = schema["properties"]
+        required = set(schema.get("required", ()))
+        keys = properties.keys() | value.keys() if strict else properties.keys()
+        for key in sorted(keys):
+            child_path = _pointer(path, key)
+            if key not in properties:
+                yield DriftIssue("unexpected_key", child_path)
+            elif key in value:
+                yield from _compare(
+                    properties[key], value[key], strict, child_path, depth + 1
+                )
+            elif key in required:
+                yield DriftIssue("missing_required", child_path)
+    elif expected == "array":
+        for index, item in enumerate(value):
+            yield from _compare(
+                schema["items"], item, strict, f"{path}/{index}", depth + 1
+            )
