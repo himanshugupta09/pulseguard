@@ -72,6 +72,7 @@ async def validate_probe_url(value: str) -> ProbeTarget:
         or not authority
         or not dns_name
         or "@" in authority
+        or "\\" in value
         or "#" in value
         or "%" in hostname
         or (url.port is not None and not 1 <= url.port <= 65535)

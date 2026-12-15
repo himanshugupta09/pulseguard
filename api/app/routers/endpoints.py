@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from ..core.database import check_runs, endpoints, incidents, utc_timestamp
 from ..core.pagination import PageCursor, PageLimit, load_page
-from ..core.security import CurrentUser, Database
+from ..core.security import DEMO_EMAIL_SUFFIX, CurrentUser, Database
 from ..schemas import (
     CheckRunRequest,
     CheckRunResponse,
@@ -16,10 +16,12 @@ from ..schemas import (
     EndpointPatch,
     EndpointResponse,
     Page,
+    UserResponse,
     validate_status_contract,
 )
 from ..services.probe_runner import ProbeUnavailable
 from ..services.url_guard import ProbeTargetError
+from .auth import DEMO_TARGETS
 
 router = APIRouter(prefix="/endpoints", tags=["endpoints"])
 checks_router = APIRouter(prefix="/checks", tags=["checks"])
@@ -63,10 +65,16 @@ async def _check_url(payload: EndpointCreate | EndpointPatch) -> None:
         ) from exc
 
 
+def _authorize_target(user: UserResponse, url: str) -> None:
+    if user.email.endswith(DEMO_EMAIL_SUFFIX) and url not in DEMO_TARGETS:
+        raise HTTPException(403, "Demo accounts can only probe the sample URLs")
+
+
 @router.post("", status_code=201, response_model=EndpointResponse)
 async def create_endpoint(
     payload: EndpointCreate, user: CurrentUser, database: Database
 ):
+    _authorize_target(user, payload.url)
     await _check_url(payload)
     now = datetime.now(UTC)
     async with database.begin() as connection:
@@ -113,6 +121,7 @@ async def update_endpoint(
     if payload.url is not None:
         async with database.connect() as connection:
             await _owned_endpoint(connection, endpoint_id, user.id)
+        _authorize_target(user, payload.url)
         await _check_url(payload)
 
     changes = payload.model_dump(mode="json", exclude_unset=True)
@@ -193,10 +202,11 @@ async def archive_endpoint(
 
 
 async def _manual_check(
-    endpoint_id: UUID, user_id: UUID, database: AsyncEngine, request: Request
+    endpoint_id: UUID, user: UserResponse, database: AsyncEngine, request: Request
 ):
     async with database.connect() as connection:
-        await _owned_endpoint(connection, endpoint_id, user_id)
+        endpoint = await _owned_endpoint(connection, endpoint_id, user.id)
+    _authorize_target(user, endpoint.url)
     try:
         return await request.app.state.probe_runner.run(endpoint_id)
     except ProbeUnavailable as exc:
@@ -211,14 +221,14 @@ async def _manual_check(
 async def run_endpoint_check(
     endpoint_id: UUID, user: CurrentUser, database: Database, request: Request
 ):
-    return await _manual_check(endpoint_id, user.id, database, request)
+    return await _manual_check(endpoint_id, user, database, request)
 
 
 @checks_router.post("/run", status_code=201, response_model=CheckRunResponse)
 async def run_check(
     payload: CheckRunRequest, user: CurrentUser, database: Database, request: Request
 ):
-    return await _manual_check(payload.endpoint_id, user.id, database, request)
+    return await _manual_check(payload.endpoint_id, user, database, request)
 
 
 @router.get("/{endpoint_id}/checks", response_model=Page[CheckRunResponse])

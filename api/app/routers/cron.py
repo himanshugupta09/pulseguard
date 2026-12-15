@@ -12,6 +12,7 @@ router = APIRouter(
     prefix="/cron", tags=["cron"], dependencies=[Depends(verify_cron_secret)]
 )
 _PAGE_SIZE = 32
+_MAX_PER_INVOCATION = 10
 
 
 @router.post("/run-due")
@@ -33,16 +34,19 @@ async def run_due(database: Database, request: Request) -> CronRunSummary:
             ~users.c.email.endswith(DEMO_EMAIL_SUFFIX),
         )
         .order_by(due_at, key)
-        .limit(_PAGE_SIZE)
     )
 
     checked = passed = opened = resolved = 0
     page_query = query
-    while True:
+    remaining = _MAX_PER_INVOCATION
+    while remaining:
         async with database.connect() as connection:
-            candidates = (await connection.execute(page_query)).all()
+            candidates = (
+                await connection.execute(page_query.limit(min(remaining, _PAGE_SIZE)))
+            ).all()
         if not candidates:
             break
+        remaining -= len(candidates)
         for endpoint_id, _ in candidates:
             try:
                 run = await request.app.state.probe_runner.run(

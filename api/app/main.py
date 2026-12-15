@@ -1,5 +1,6 @@
 import os
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
@@ -7,10 +8,47 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from starlette.types import ASGIApp
 
 from .core.database import async_database_url
+from .core.http import APIRequestLimits
+from .core.security import AuthRateLimits
 from .routers import auth, cron, endpoints, incidents
 from .services.probe_runner import ProbeRunner
+
+
+class PulseGuardApp(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        stack = APIRequestLimits(super().build_middleware_stack())
+        if self.state.cors_origins:
+            return CORSMiddleware(
+                stack,
+                allow_origins=self.state.cors_origins,
+                allow_methods=["GET", "POST", "PATCH", "DELETE"],
+                allow_headers=["Authorization", "Content-Type"],
+                expose_headers=["Retry-After"],
+            )
+        return stack
+
+
+def _cors_origins(value: str) -> list[str]:
+    origins = []
+    for item in value.split(","):
+        origin = item.strip()
+        if not origin:
+            continue
+        parts = urlsplit(origin)
+        if (
+            parts.scheme not in {"https", "http"}
+            or not parts.hostname
+            or parts.username is not None
+            or parts.path not in {"", "/"}
+            or "?" in origin
+            or "#" in origin
+        ):
+            raise ValueError("CORS_ORIGINS must contain explicit HTTP or HTTPS origins")
+        origins.append(str(httpx.URL(origin)).rstrip("/"))
+    return origins
 
 
 def create_app(
@@ -36,8 +74,10 @@ def create_app(
             if own_database is not None:
                 await own_database.dispose()
 
-    application = FastAPI(title="PulseGuard", version="1.0.0", lifespan=lifespan)
+    application = PulseGuardApp(title="PulseGuard", version="1.0.0", lifespan=lifespan)
     application.state.database = engine
+    application.state.auth_rate_limits = AuthRateLimits()
+    application.state.cors_origins = _cors_origins(os.getenv("CORS_ORIGINS", ""))
     application.state.jwt_secret = (
         os.getenv("JWT_SECRET") if jwt_secret is None else jwt_secret
     )
@@ -47,19 +87,6 @@ def create_app(
     application.state.probe_runner = (
         ProbeRunner(engine, transport=probe_transport) if engine is not None else None
     )
-
-    origins = [
-        origin.strip()
-        for origin in os.getenv("CORS_ORIGINS", "").split(",")
-        if origin.strip()
-    ]
-    if origins:
-        application.add_middleware(
-            CORSMiddleware,
-            allow_origins=origins,
-            allow_methods=["GET", "POST", "PATCH", "DELETE"],
-            allow_headers=["Authorization", "Content-Type"],
-        )
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(

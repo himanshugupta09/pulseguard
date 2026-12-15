@@ -8,7 +8,7 @@ import { useSessionToken } from "@/lib/session";
 import { setToken } from "@/lib/storage";
 
 export default function RootLayout() {
-  const token = useSessionToken();
+  const { token, revision } = useSessionToken();
 
   return (
     <SafeAreaView edges={["top", "left", "right"]} style={styles.app}>
@@ -28,7 +28,7 @@ export default function RootLayout() {
             </View>
           )}
           <Stack
-            key={token ? "workspace" : "signed-out"}
+            key={revision}
             screenOptions={{ headerShown: false, contentStyle: styles.app }}
           >
             <Stack.Protected guard={!!token} redirectTo="login">

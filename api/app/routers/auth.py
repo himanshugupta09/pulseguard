@@ -34,10 +34,14 @@ _DEMO_SAMPLES = (
         },
     ),
 )
+DEMO_TARGETS = frozenset(url for _, url, _ in _DEMO_SAMPLES)
 
 
 @router.post("/register", status_code=201)
-async def register(payload: RegisterRequest, database: Database) -> UserResponse:
+async def register(
+    payload: RegisterRequest, database: Database, request: Request
+) -> UserResponse:
+    request.app.state.auth_rate_limits.check(request, "register", 5)
     if payload.email.endswith(DEMO_EMAIL_SUFFIX):
         raise HTTPException(422, "That email domain is reserved for demo accounts")
     user = UserResponse(id=uuid4(), email=payload.email, created_at=datetime.now(UTC))
@@ -56,6 +60,8 @@ async def register(payload: RegisterRequest, database: Database) -> UserResponse
 async def login(
     payload: Credentials, database: Database, request: Request, response: Response
 ) -> TokenResponse:
+    secret = get_jwt_secret(request)
+    request.app.state.auth_rate_limits.check(request, "login", 10)
     async with database.connect() as connection:
         user = (
             (
@@ -76,7 +82,7 @@ async def login(
     if not await run_in_threadpool(verify_password, payload.password, encoded):
         raise invalid_credentials()
     response.headers["Cache-Control"] = "no-store"
-    return create_access_token(user.id, get_jwt_secret(request))
+    return create_access_token(user.id, secret)
 
 
 @router.get("/me")
@@ -98,6 +104,7 @@ async def demo(
         if user.email.endswith(DEMO_EMAIL_SUFFIX):
             return create_access_token(user.id, secret)
 
+    request.app.state.auth_rate_limits.check(request, "demo", 5)
     user_id = uuid4()
     now = datetime.now(UTC)
     async with database.begin() as connection:

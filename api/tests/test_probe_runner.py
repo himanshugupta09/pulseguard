@@ -22,7 +22,7 @@ from app.services.probe_runner import (
     _incidents,
     _runs,
 )
-from app.services.url_guard import validate_probe_url
+from app.services.url_guard import ProbeTargetError, validate_probe_url
 
 _CONTRACT = {
     "type": "object",
@@ -485,3 +485,84 @@ async def test_incident_write_failure_rolls_back_check_and_schedule(database):
     (endpoint,) = await _rows(database, _endpoints)
     assert endpoint.next_due_at == original.next_due_at
     assert endpoint.lease_token is not None
+
+
+async def test_rejects_ambiguous_url_separators_before_dns(dns):
+    dns["probe.example\\"] = ["93.184.215.14"]
+    with pytest.raises(ProbeTargetError, match="blocked_destination"):
+        await validate_probe_url("https://probe.example\\/health")
+
+
+async def test_recorded_redirect_status_does_not_depend_on_location_syntax(database):
+    endpoint_id = await _seed(database, expected_status=302, body_contract=None)
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            302, headers={"Location": "https://probe.example:invalid"}
+        )
+    )
+    run = await ProbeRunner(database, transport=transport).run(endpoint_id)
+    assert (run.outcome, run.observed_status, run.error_code) == ("passed", 302, None)
+
+
+async def test_rechecks_dns_and_never_connects_after_address_changes(database, dns):
+    endpoint_id = await _seed(database)
+    await validate_probe_url("https://probe.example/")
+    dns["probe.example"] = ["::ffff:127.0.0.1"]
+
+    def no_request(_request):
+        pytest.fail("The blocked destination must never reach the transport")
+
+    run = await ProbeRunner(database, transport=httpx.MockTransport(no_request)).run(
+        endpoint_id
+    )
+    assert (run.outcome, run.error_code) == ("probe_error", "blocked_destination")
+
+
+async def test_html_gateway_error_keeps_status_and_body_diagnostics(database):
+    endpoint_id = await _seed(database)
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(502, text="<h1>Bad Gateway</h1>")
+    )
+    run = await ProbeRunner(database, transport=transport).run(endpoint_id)
+    assert run.outcome == "contract_failed"
+    assert run.differences == [
+        DriftIssue("status_mismatch", "", 200, 502),
+        DriftIssue("invalid_json", ""),
+    ]
+
+
+async def test_amplified_drift_paths_have_a_byte_budget(database, monkeypatch):
+    monkeypatch.setattr(probe_runner, "_MAX_DIAGNOSTIC_BYTES", 400, raising=False)
+    key = "a" * 120
+    contract = {
+        "type": "object",
+        "properties": {key: {"type": "object", "properties": {}}},
+    }
+    endpoint_id = await _seed(database, body_contract=contract, strict_mode=True)
+    payload = {key: {f"unexpected-{index}": True for index in range(10)}}
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    run = await ProbeRunner(database, transport=transport).run(endpoint_id)
+    assert run.outcome == "contract_failed"
+    assert run.diff_truncated
+    assert 0 < len(run.differences) < 4
+
+
+async def test_automatic_recovery_never_precedes_incident_opening(database):
+    endpoint_id = await _seed(database)
+    answers = iter(
+        [
+            httpx.Response(502, text="Upstream unavailable"),
+            httpx.Response(200, json={"ok": True}),
+        ]
+    )
+    runner = ProbeRunner(
+        database, transport=httpx.MockTransport(lambda _: next(answers))
+    )
+    await runner.run(endpoint_id)
+    later = datetime.now(UTC) + timedelta(minutes=1)
+    async with database.begin() as connection:
+        await connection.execute(_incidents.update().values(opened_at=later))
+    recovered = await runner.run(endpoint_id)
+    (incident,) = await _rows(database, _incidents)
+    assert incident.resolved_by_check_run_id == recovered.id
+    assert incident.resolved_at == incident.opened_at

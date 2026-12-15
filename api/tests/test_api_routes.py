@@ -1,3 +1,4 @@
+import base64
 import secrets
 import socket
 from collections import deque
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.database import endpoints, users
 from app.main import create_app
-from app.routers import cron
+from app.routers import auth, cron
 
 pytestmark = pytest.mark.asyncio
 
@@ -243,6 +244,16 @@ async def test_owner_scoped_crud_pagination_and_check_history(client, replies):
         await client.patch(path, headers=other_headers, json={"name": "stolen"})
     ).status_code == 404
     assert (
+        await client.post(
+            "checks/run", headers=other_headers, json={"endpoint_id": endpoint["id"]}
+        )
+    ).status_code == 404
+    assert (
+        await client.get(
+            "checks", headers=other_headers, params={"endpoint_id": endpoint["id"]}
+        )
+    ).status_code == 404
+    assert (
         await client.get(
             "incidents", headers=other_headers, params={"endpoint_id": endpoint["id"]}
         )
@@ -461,3 +472,179 @@ async def test_cron_fails_closed_without_distinct_configured_secret(
         assert (
             await client.post("cron/run-due", headers={"X-Cron-Secret": "irrelevant"})
         ).status_code == 503
+
+
+async def test_short_cron_secret_is_rejected(client, application):
+    application.state.cron_secret = "short"
+    response = await client.post("cron/run-due", headers={"X-Cron-Secret": "short"})
+    assert response.status_code == 503
+
+
+async def test_blank_jwt_key_disables_token_issuance(client, application):
+    application.state.jwt_secret = " " * 32
+    assert (await client.post("auth/demo")).status_code == 503
+
+
+async def test_new_accounts_require_a_longer_password_without_mfa(client):
+    response = await client.post(
+        "auth/register", json={"email": "owner@example.com", "password": "shorttest"}
+    )
+    assert response.status_code == 422
+
+
+async def test_private_api_responses_are_not_cacheable(client):
+    _, headers = await _account(client, "owner@example.com")
+    response = await client.get("endpoints", headers=headers)
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_login_throttles_a_source_before_more_password_work(client, monkeypatch):
+    checked = []
+
+    def reject_password(password, encoded):
+        checked.append(password)
+        return False
+
+    monkeypatch.setattr(auth, "verify_password", reject_password)
+    credentials = {"email": "owner@example.com", "password": _PASSWORD}
+    for _ in range(10):
+        assert (await client.post("auth/login", json=credentials)).status_code == 401
+    rejected = await client.post("auth/login", json=credentials)
+    assert rejected.status_code == 429
+    assert int(rejected.headers["retry-after"]) > 0
+    assert len(checked) == 10
+
+
+async def test_demo_account_creation_has_a_source_limit(client):
+    for _ in range(5):
+        assert (await client.post("auth/demo")).status_code == 200
+    assert (await client.post("auth/demo")).status_code == 429
+
+
+async def test_demo_cannot_add_or_change_to_other_probe_targets(client):
+    headers = _bearer(await client.post("auth/demo"))
+    rejected = await client.post("endpoints", headers=headers, json=_ENDPOINT)
+    assert rejected.status_code == 403
+    demo_endpoints = (await client.get("endpoints", headers=headers)).json()["items"]
+    patched = await client.patch(
+        f"endpoints/{demo_endpoints[0]['id']}",
+        headers=headers,
+        json={"url": _ENDPOINT["url"]},
+    )
+    assert patched.status_code == 403
+
+
+async def test_existing_demo_targets_are_checked_before_manual_probes(
+    client, database, replies
+):
+    headers = _bearer(await client.post("auth/demo"))
+    monitor = (await client.get("endpoints", headers=headers)).json()["items"][0]
+    async with database.begin() as connection:
+        await connection.execute(
+            endpoints.update()
+            .where(endpoints.c.id == UUID(monitor["id"]))
+            .values(url=_ENDPOINT["url"])
+        )
+    replies.append(httpx.Response(200, json={"ok": True}))
+    rejected = await client.post(f"endpoints/{monitor['id']}/check", headers=headers)
+    assert rejected.status_code == 403
+    assert len(replies) == 1
+
+
+async def test_cron_defers_backlog_beyond_the_invocation_limit(
+    client, application, monkeypatch, replies
+):
+    monkeypatch.setattr(cron, "_MAX_PER_INVOCATION", 1, raising=False)
+    _, owner = await _account(client, "owner@example.com")
+    await _endpoint(client, owner)
+    await _endpoint(client, owner, name="Deferred target")
+    replies.extend(
+        [httpx.Response(200, json={"ok": True}), httpx.Response(200, json={"ok": True})]
+    )
+    headers = {"X-Cron-Secret": application.state.cron_secret}
+    assert (await client.post("cron/run-due", headers=headers)).json()["checked"] == 1
+    assert (await client.post("cron/run-due", headers=headers)).json()["checked"] == 1
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_large_api_request_is_rejected_before_parsing(client, streamed):
+    data = (
+        b'{"email":"owner@example.com","password":"test-only passphrase","extra":"'
+        + b"a" * 1_048_576
+        + b'"}'
+    )
+
+    async def chunks():
+        for index in range(0, len(data), 65536):
+            yield data[index : index + 65536]
+
+    response = await client.post(
+        "auth/register",
+        headers={"Content-Type": "application/json"},
+        content=chunks() if streamed else data,
+    )
+    assert response.status_code == 413
+
+
+async def test_api_limits_apply_when_the_service_has_a_proxy_prefix(application):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application, root_path="/proxy"),
+        base_url="https://api.example",
+    ) as proxy:
+        response = await proxy.post(
+            "/proxy/api/v1/auth/register", content=b" " * 1_048_577
+        )
+    assert response.status_code == 413
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_validation_error_handles_invalid_unicode_in_field_names(client):
+    response = await client.post(
+        "auth/register",
+        headers={"Content-Type": "application/json"},
+        content=rb'{"email":"owner@example.com","password":"test-only passphrase","\ud800":true}',
+    )
+    assert response.status_code == 422
+    assert _PASSWORD not in response.text
+
+
+async def test_cursor_timestamp_must_be_representable_in_utc(client):
+    _, owner = await _account(client, "owner@example.com")
+    cursor = base64.urlsafe_b64encode(
+        b"0001-01-01T00:00:00+01:00|00000000-0000-0000-0000-000000000000"
+    ).decode()
+    response = await client.get("endpoints", headers=owner, params={"cursor": cursor})
+    assert response.status_code == 422
+
+
+async def test_cors_normalizes_configured_origin_and_covers_server_errors(monkeypatch):
+    monkeypatch.setenv("CORS_ORIGINS", "https://web.example/ , https://plain.example")
+    app = create_app()
+
+    @app.get("/api/v1/test-error")
+    async def error():
+        raise RuntimeError("test failure")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="https://api.example",
+    ) as browser:
+        preflight = await browser.options(
+            "/api/v1/endpoints",
+            headers={
+                "Origin": "https://web.example",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "Authorization",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers["access-control-allow-origin"] == "https://web.example"
+        failed = await browser.get(
+            "/api/v1/test-error", headers={"Origin": "https://plain.example"}
+        )
+        assert failed.status_code == 500
+        assert failed.headers["access-control-allow-origin"] == "https://plain.example"
+        unknown = await browser.get(
+            "/api/v1/test-error", headers={"Origin": "https://other.example"}
+        )
+        assert "access-control-allow-origin" not in unknown.headers

@@ -71,7 +71,7 @@ class Credentials(RequestModel):
 
 
 class RegisterRequest(Credentials):
-    password: Annotated[str, Field(min_length=8, max_length=256)]
+    password: Annotated[str, Field(min_length=15, max_length=256)]
 
 
 class UserResponse(ResponseModel):

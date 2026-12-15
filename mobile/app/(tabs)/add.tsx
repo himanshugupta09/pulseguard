@@ -7,6 +7,7 @@ import { api, type Contract } from "@/lib/api";
 import { messageFrom, sampleMonitor } from "@/lib/monitoring";
 
 const initialForm = { name: "", url: "", expectedStatus: "200", contract: "", strict: false };
+const maxContractLength = 65536;
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -14,21 +15,24 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function isContract(value: unknown, depth = 0): value is Contract {
   if (depth > 64 || !record(value) || (value.nullable !== undefined && typeof value.nullable !== "boolean")) return false;
+  const fields = Object.keys(value).filter((key) => key !== "type" && key !== "nullable");
   switch (value.type) {
     case "object": {
       const properties = value.properties;
+      if (fields.some((key) => key !== "properties" && key !== "required")) return false;
       if (!record(properties) || !Object.values(properties).every((child) => isContract(child, depth + 1))) return false;
       if (value.required === undefined) return true;
       return Array.isArray(value.required) && new Set(value.required).size === value.required.length &&
         value.required.every((key: unknown) => typeof key === "string" && Object.hasOwn(properties, key));
     }
-    case "array": return isContract(value.items, depth + 1);
-    case "string": case "integer": case "number": case "boolean": return true;
+    case "array": return fields.every((key) => key === "items") && isContract(value.items, depth + 1);
+    case "string": case "integer": case "number": case "boolean": return fields.length === 0;
     default: return false;
   }
 }
 
 function parseContract(text: string): Contract | null {
+  if (text.length > maxContractLength) throw new Error("The expected contract is too large for the editor.");
   if (!text.trim()) return null;
   let value: unknown;
   try {
@@ -37,7 +41,7 @@ function parseContract(text: string): Contract | null {
     throw new Error("Enter valid JSON in the expected contract editor.");
   }
   if (value === null) return null;
-  if (!isContract(value)) throw new Error("Enter a contract descriptor with a type, or use the sample preset to get started.");
+  if (!isContract(value)) throw new Error("Use supported type descriptors and fields. Load the sample preset for an example.");
   return value;
 }
 
@@ -45,6 +49,7 @@ export default function AddMonitor() {
   const [form, setForm] = useState(initialForm);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
+  const [contractError, setContractError] = useState<string>();
 
   function update<K extends keyof typeof form>(field: K, value: (typeof form)[K]) {
     setForm((previous) => ({ ...previous, [field]: value }));
@@ -53,6 +58,7 @@ export default function AddMonitor() {
   async function submit() {
     if (pending) return;
     setError(undefined);
+    setContractError(undefined);
     try {
       const name = form.name.trim();
       const url = form.url.trim();
@@ -62,9 +68,15 @@ export default function AddMonitor() {
       if (!/^\d{3}$/.test(form.expectedStatus.trim()) || expectedStatus < 200 || expectedStatus > 599) {
         throw new Error("Choose an expected HTTP status between 200 and 599.");
       }
-      const contract = parseContract(form.contract);
-      if ([204, 205, 304].includes(expectedStatus) && contract) {
-        throw new Error("Leave the expected contract blank for a status-only response.");
+      let contract: Contract | null;
+      try {
+        contract = parseContract(form.contract);
+        if ([204, 205, 304].includes(expectedStatus) && contract) {
+          throw new Error("Leave the expected contract blank for a status-only response.");
+        }
+      } catch (cause) {
+        setContractError(messageFrom(cause));
+        return;
       }
       setPending(true);
       const endpoint = await api.endpoints.create({
@@ -92,6 +104,7 @@ export default function AddMonitor() {
           <Button label="Load Sample Preset" icon="zap" disabled={pending} onPress={() => {
             setForm({ ...sampleMonitor, strict: false });
             setError(undefined);
+            setContractError(undefined);
           }} />
         </View>
         <Field label="Monitor name" value={form.name} placeholder="Production health check" maxLength={200}
@@ -102,12 +115,19 @@ export default function AddMonitor() {
         <View style={styles.twoColumns}>
           <View style={styles.column}><Field label="HTTP method" value="GET" editable={false} help="The API uses GET for probes." /></View>
           <View style={styles.column}><Field label="Expected status code" value={form.expectedStatus} placeholder="200"
-            keyboardType="number-pad" editable={!pending} maxLength={3} onChangeText={(value) => update("expectedStatus", value)} /></View>
+            keyboardType="number-pad" editable={!pending} maxLength={3} onChangeText={(value) => {
+              update("expectedStatus", value);
+              setContractError(undefined);
+            }} /></View>
         </View>
         <Field label="Expected contract (JSON)" value={form.contract} multiline code autoCapitalize="none"
-          autoCorrect={false} editable={!pending} placeholder={'{\n  "type": "object",\n  "properties": {}\n}'}
+          autoCorrect={false} editable={!pending} maxLength={maxContractLength} placeholder={'{\n  "type": "object",\n  "properties": {}\n}'}
           help="Use a type descriptor. Leave blank to check only the HTTP status."
-          onChangeText={(value) => update("contract", value)} />
+          onChangeText={(value) => {
+            update("contract", value);
+            setContractError(undefined);
+          }} />
+        {contractError && <Notice message={contractError} error />}
         <View style={styles.switchRow}>
           <View style={styles.switchCopy}>
             <Text style={textStyles.label}>Strict mode</Text>

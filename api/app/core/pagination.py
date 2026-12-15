@@ -25,8 +25,9 @@ async def load_page(
             anchor = datetime.fromisoformat(time_value)
             if anchor.tzinfo is None:
                 raise ValueError("Cursor timestamp must include a timezone")
+            anchor = utc_timestamp(anchor)
             anchor_id = UUID(id_value)
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise HTTPException(422, "Invalid pagination cursor") from exc
         query = query.where(
             or_(timestamp < anchor, and_(timestamp == anchor, key < anchor_id))

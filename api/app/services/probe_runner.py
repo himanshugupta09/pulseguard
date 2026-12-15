@@ -16,10 +16,11 @@ from ..core.database import check_runs as _runs
 from ..core.database import endpoints as _endpoints
 from ..core.database import incidents as _incidents
 from ..core.database import utc_timestamp
-from .contract_diff import MAX_CONTRACT_DEPTH, DriftIssue, compare_contract
+from .contract_diff import MAX_CONTRACT_DEPTH, DriftIssue, iter_contract_issues
 from .url_guard import ProbeTargetError, validate_probe_url
 
 _MAX_DIFFERENCES = 100
+_MAX_DIAGNOSTIC_BYTES = 64 * 1024
 
 type Trigger = Literal["manual", "scheduled"]
 type Outcome = Literal["passed", "contract_failed", "probe_error"]
@@ -102,6 +103,12 @@ def _check_depth(value: Any, depth: int) -> None:
         _check_depth(child, depth + 1)
 
 
+async def _ignore_redirect_location(response: httpx.Response) -> None:
+    # HTTPX otherwise constructs a next request from Location even with redirects disabled.
+    if response.is_redirect:
+        response.headers.pop("Location", None)
+
+
 class ProbeRunner:
     def __init__(
         self,
@@ -177,6 +184,7 @@ class ProbeRunner:
         start = perf_counter_ns()
         observed_status = None
         differences: list[DriftIssue] = []
+        truncated = False
         error_code = None
         try:
             async with asyncio.timeout(self._timeout):
@@ -188,6 +196,7 @@ class ProbeRunner:
                         transport=self._transport,
                         trust_env=False,
                         follow_redirects=False,
+                        event_hooks={"response": [_ignore_redirect_location]},
                     ) as client,
                     client.stream(
                         "GET",
@@ -215,11 +224,11 @@ class ProbeRunner:
                         )
                     body_contract = reservation.body_contract
                     if body_contract is not None:
-                        body_issues, error_code = await self._body_diff(
+                        body_issues, error_code, truncated = await self._body_diff(
                             response,
                             body_contract,
                             reservation.strict_mode,
-                            _MAX_DIFFERENCES - len(differences) + 1,
+                            _MAX_DIFFERENCES - len(differences),
                         )
                         differences.extend(body_issues)
         except ProbeTargetError as exc:
@@ -232,7 +241,7 @@ class ProbeRunner:
         outcome: Outcome = "passed"
         if error_code is not None:
             outcome = "probe_error"
-        elif differences:
+        elif differences or truncated:
             outcome = "contract_failed"
 
         return CheckRun(
@@ -245,30 +254,37 @@ class ProbeRunner:
             expected_status=reservation.expected_status,
             observed_status=observed_status,
             outcome=outcome,
-            differences=differences[:_MAX_DIFFERENCES],
-            diff_truncated=len(differences) > _MAX_DIFFERENCES,
+            differences=differences,
+            diff_truncated=truncated,
             error_code=error_code,
         )
 
     async def _body_diff(
         self, response: httpx.Response, contract: dict, strict: bool, limit: int
-    ) -> tuple[list[DriftIssue], str | None]:
+    ) -> tuple[list[DriftIssue], str | None, bool]:
         # A compressed chunk could expand past the size limit before HTTPX yields it.
         if (
             response.headers.get("content-encoding", "identity").strip().lower()
             != "identity"
         ):
-            return [], "unsupported_content_encoding"
+            return [], "unsupported_content_encoding", False
         body = bytearray()
         async for chunk in response.aiter_bytes():
             if len(body) + len(chunk) > self._max_body_bytes:
-                return [], "response_too_large"
+                return [], "response_too_large", False
             body.extend(chunk)
         try:
             payload = _decode_payload(body)
         except (ValueError, ArithmeticError, RecursionError):
-            return [DriftIssue("invalid_json", "")], None
-        return compare_contract(contract, payload, strict, limit=limit), None
+            return [DriftIssue("invalid_json", "")], None, False
+        issues: list[DriftIssue] = []
+        size = 0
+        for issue in iter_contract_issues(contract, payload, strict):
+            size += len(json.dumps(asdict(issue))) + 2
+            if size > _MAX_DIAGNOSTIC_BYTES or len(issues) >= limit:
+                return issues, None, True
+            issues.append(issue)
+        return issues, None, False
 
     async def _finalize(
         self, reservation: _Reservation, run: CheckRun
@@ -306,15 +322,15 @@ class ProbeRunner:
 async def _update_incident(
     connection: AsyncConnection, run: CheckRun
 ) -> IncidentTransition | None:
-    incident_id = (
+    incident = (
         await connection.execute(
-            select(_incidents.c.id).where(
+            select(_incidents.c.id, _incidents.c.opened_at).where(
                 _incidents.c.endpoint_id == run.endpoint_id,
                 _incidents.c.resolved_at.is_(None),
             )
         )
-    ).scalar_one_or_none()
-    if incident_id is None:
+    ).one_or_none()
+    if incident is None:
         if run.outcome != "passed":
             await connection.execute(
                 _incidents.insert().values(
@@ -328,12 +344,12 @@ async def _update_incident(
             return "opened"
         return None
 
-    update_incident = _incidents.update().where(_incidents.c.id == incident_id)
+    update_incident = _incidents.update().where(_incidents.c.id == incident.id)
     if run.outcome == "passed":
         await connection.execute(
             update_incident.values(
                 resolved_by_check_run_id=run.id,
-                resolved_at=run.finished_at,
+                resolved_at=max(run.finished_at, utc_timestamp(incident.opened_at)),
                 resolution_reason="recovered",
             )
         )

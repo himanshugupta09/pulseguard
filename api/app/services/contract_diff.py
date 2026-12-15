@@ -24,8 +24,14 @@ def compare_contract(
     limit: int | None = None,
 ) -> list[DriftIssue]:
     """Compare a stored contract descriptor with a JSON value in traversal order."""
-    issues = _compare(expected_schema, actual_payload, strict, "", 0)
+    issues = iter_contract_issues(expected_schema, actual_payload, strict)
     return list(issues if limit is None else islice(issues, limit))
+
+
+def iter_contract_issues(
+    expected_schema: dict, actual_payload: Any, strict: bool = False
+) -> Iterator[DriftIssue]:
+    return _compare(expected_schema, actual_payload, strict, "", 0)
 
 
 def _json_type(value: Any) -> str:

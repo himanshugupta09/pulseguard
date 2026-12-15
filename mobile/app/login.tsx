@@ -5,7 +5,7 @@ import { Brand, Button, Field, Notice } from "@/components/ui";
 import { colors, textStyles } from "@/components/theme";
 import { api } from "@/lib/api";
 import { messageFrom } from "@/lib/monitoring";
-import { setToken } from "@/lib/storage";
+import { didSessionExpire, setToken } from "@/lib/storage";
 
 export default function Login() {
   const wide = useWindowDimensions().width >= 880;
@@ -23,8 +23,8 @@ export default function Login() {
       setError("Enter your email address and password.");
       return;
     }
-    if (!demo && register && password.length < 8) {
-      setError("Choose a password with at least 8 characters.");
+    if (!demo && register && Array.from(password).length < 15) {
+      setError("Choose a password with at least 15 characters.");
       return;
     }
     setWorking(demo ? "demo" : "account");
@@ -34,7 +34,7 @@ export default function Login() {
         setRegister(false);
       }
       const token = demo ? await api.auth.demo() : await api.auth.login(credentials);
-      await setToken(token.access_token);
+      await setToken(token.access_token, token.expires_in);
     } catch (cause) {
       setError(messageFrom(cause));
     } finally {
@@ -60,10 +60,11 @@ export default function Login() {
             <Text accessibilityRole="header" style={textStyles.heading}>{register ? "Create your account" : "Sign in"}</Text>
             <Field label="Email address" placeholder="you@example.com" autoComplete="email" keyboardType="email-address"
               autoCapitalize="none" autoCorrect={false} value={email} onChangeText={setEmail} editable={!working} />
-            <Field label="Password" placeholder={register ? "At least 8 characters" : "Your password"}
+            <Field label="Password" placeholder={register ? "At least 15 characters" : "Your password"}
               autoComplete={register ? "new-password" : "current-password"} secureTextEntry value={password}
               onChangeText={setPassword} onSubmitEditing={() => void signIn()} editable={!working} />
             {error && <Notice message={error} error />}
+            {!error && didSessionExpire() && <Notice message="Your session expired. Sign in to continue." />}
             <Button label={register ? "Create account" : "Sign in"} icon="arrow-right" wide
               onPress={() => void signIn()} pending={working === "account"} disabled={working === "demo"} />
             <View style={styles.accountSwitch}>

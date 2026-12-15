@@ -1,7 +1,5 @@
+import { apiConfig } from "./api-config";
 import { clearRejectedToken, getToken } from "./storage";
-
-const origin = (process.env.EXPO_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
-const apiRoot = origin.endsWith("/api/v1") ? origin : `${origin}/api/v1`;
 
 export type Credentials = { email: string; password: string };
 export type Account = { id: string; email: string; created_at: string };
@@ -85,6 +83,7 @@ type RequestOptions = {
   auth?: boolean;
   signal?: AbortSignal;
   headers?: Record<string, string>;
+  timeoutMs?: number;
 };
 
 export class ApiError extends Error {
@@ -114,26 +113,48 @@ function errorMessage(payload: unknown, status: number) {
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = "GET", body, auth = true, signal, headers: extraHeaders } = options;
+  const { root, error } = apiConfig;
+  if (root === undefined) throw new ApiError(error, 0);
+  const { method = "GET", body, auth = true, signal, headers: extraHeaders, timeoutMs = 20_000 } = options;
   const token = auth ? await getToken() : null;
   const headers = new Headers(extraHeaders);
   headers.set("Accept", "application/json");
   if (body !== undefined) headers.set("Content-Type", "application/json");
   if (token) headers.set("Authorization", `Bearer ${token}`);
 
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  let timedOut = false;
+  const timeout = setTimeout(() => { timedOut = true; abort(); }, timeoutMs);
+
   let response: Response;
   let content: string;
   try {
-    response = await fetch(`${apiRoot}${path}`, {
+    response = await fetch(`${root}${path}`, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
+      signal: controller.signal,
+      redirect: "error",
+      cache: "no-store",
     });
+    if (response.status === 401 && token) {
+      clearRejectedToken(token);
+      abort();
+      throw new ApiError("Your session expired. Sign in again.", 401);
+    }
     content = await response.text();
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    throw new ApiError("Could not reach the PulseGuard API. Check the connection and API URL.", 0);
+  } catch (cause) {
+    if (signal?.aborted || cause instanceof ApiError) throw cause;
+    if (timedOut) throw new ApiError("The PulseGuard API took too long to respond.", 0);
+    const crossOrigin = typeof window !== "undefined" && window.location?.origin && new URL(root).origin !== window.location.origin;
+    const help = crossOrigin ? " Check that the API allows this browser origin in CORS_ORIGINS." : " Check the connection and API URL.";
+    throw new ApiError(`Could not reach the PulseGuard API.${help}`, 0);
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", abort);
   }
 
   let payload: unknown;
@@ -143,10 +164,22 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     if (response.ok) throw new ApiError("The PulseGuard API returned an invalid JSON response.", response.status);
   }
   if (!response.ok) {
-    if (response.status === 401 && token) clearRejectedToken(token);
-    throw new ApiError(errorMessage(payload, response.status), response.status);
+    const retry = response.headers.get("Retry-After");
+    const delay = response.status === 429 && retry && /^\d+$/.test(retry) ? ` Try again in ${retry} seconds.` : "";
+    throw new ApiError(errorMessage(payload, response.status) + delay, response.status);
   }
+  if (payload === undefined && response.status !== 204) throw new ApiError("The PulseGuard API returned an empty response.", response.status);
   return payload as T;
+}
+
+async function authenticate(path: string, body?: Credentials): Promise<AccessToken> {
+  const response = await request<unknown>(path, { method: "POST", body, auth: body === undefined });
+  if (!isRecord(response) || typeof response.access_token !== "string" || !response.access_token ||
+    response.token_type !== "bearer" || typeof response.expires_in !== "number" ||
+    !Number.isInteger(response.expires_in) || response.expires_in <= 0 || response.expires_in > 86400) {
+    throw new ApiError("The PulseGuard API returned invalid sign-in information.", 200);
+  }
+  return { access_token: response.access_token, expires_in: response.expires_in, token_type: response.token_type };
 }
 
 function withQuery(path: string, values: Record<string, string | number | null | undefined>) {
@@ -163,9 +196,9 @@ const incidentPath = (id: string) => `/incidents/${encodeURIComponent(id)}`;
 export const api = {
   auth: {
     register: (body: Credentials) => request<Account>("/auth/register", { method: "POST", body, auth: false }),
-    login: (body: Credentials) => request<AccessToken>("/auth/login", { method: "POST", body, auth: false }),
+    login: (body: Credentials) => authenticate("/auth/login", body),
     me: (signal?: AbortSignal) => request<Account>("/auth/me", { signal }),
-    demo: () => request<AccessToken>("/auth/demo", { method: "POST" }),
+    demo: () => authenticate("/auth/demo"),
   },
   endpoints: {
     list: (query: PageQuery = {}, signal?: AbortSignal) =>
@@ -195,6 +228,7 @@ export const api = {
     runDue: (secret: string) => request<CronRunSummary>("/cron/run-due", {
       method: "POST",
       auth: false,
+      timeoutMs: 120_000,
       headers: { "X-Cron-Secret": secret },
     }),
   },
