@@ -5,10 +5,10 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import select
 
-from ..core.database import endpoints, incidents, utc_timestamp
+from ..core.database import alert_deliveries, endpoints, incidents, utc_timestamp
 from ..core.pagination import PageCursor, PageLimit, load_page
 from ..core.security import CurrentUser, Database
-from ..schemas import IncidentResponse, IncidentStatus, Page
+from ..schemas import AlertDeliveryResponse, IncidentResponse, IncidentStatus, Page
 from .endpoints import _owned_endpoint
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
@@ -62,6 +62,28 @@ async def get_incident(incident_id: UUID, user: CurrentUser, database: Database)
     if row is None:
         raise HTTPException(404, "Incident not found")
     return row
+
+
+@router.get("/{incident_id}/deliveries", response_model=Page[AlertDeliveryResponse])
+async def list_deliveries(
+    incident_id: UUID,
+    user: CurrentUser,
+    database: Database,
+    limit: PageLimit = 25,
+    cursor: PageCursor = None,
+):
+    await get_incident(incident_id, user, database)
+    query = select(alert_deliveries).where(
+        alert_deliveries.c.incident_id == incident_id
+    )
+    return await load_page(
+        database,
+        query,
+        alert_deliveries.c.created_at,
+        alert_deliveries.c.id,
+        limit,
+        cursor,
+    )
 
 
 @router.post("/{incident_id}/resolve", response_model=IncidentResponse)

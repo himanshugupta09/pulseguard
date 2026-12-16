@@ -1,10 +1,15 @@
 import asyncio
 import socket
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from urllib.parse import urlsplit
 
 import httpx
+from starlette.types import ASGIApp
+
+CHAOS_CHECKOUT_PATH = "/api/v1/chaos/checkout"
+CHAOS_CHECKOUT_URL = f"http://pulseguard.localhost{CHAOS_CHECKOUT_PATH}"
 
 _IPV4_PROTOCOL_ASSIGNMENTS = ip_network("192.0.0.0/24")
 _GLOBAL_PROTOCOL_ANYCAST = {ip_address("192.0.0.9"), ip_address("192.0.0.10")}
@@ -57,7 +62,7 @@ def _public_address(value: str) -> IPv4Address | IPv6Address:
     return address
 
 
-async def validate_probe_url(value: str) -> ProbeTarget:
+async def validate_probe_url(value: str, *, https_only: bool = False) -> ProbeTarget:
     """Validate every DNS answer and return an IP-pinned HTTP target."""
     try:
         authority = urlsplit(value).netloc
@@ -69,6 +74,7 @@ async def validate_probe_url(value: str) -> ProbeTarget:
     dns_name = hostname.rstrip(".")
     if (
         url.scheme not in {"http", "https"}
+        or (https_only and url.scheme != "https")
         or not authority
         or not dns_name
         or "@" in authority
@@ -103,3 +109,80 @@ async def validate_probe_url(value: str) -> ProbeTarget:
         host_header=url.netloc.decode("ascii"),
         tls_hostname=dns_name,
     )
+
+
+async def _ignore_redirect_location(response: httpx.Response) -> None:
+    # HTTPX otherwise constructs a next request from Location even with redirects disabled.
+    if response.is_redirect:
+        response.headers.pop("Location", None)
+
+
+@asynccontextmanager
+async def open_guarded_response(
+    method: str,
+    url: str,
+    *,
+    timeout: float,
+    transport: httpx.AsyncBaseTransport | None = None,
+    headers: dict[str, str] | None = None,
+    json: dict | None = None,
+    https_only: bool = False,
+    chaos_app: ASGIApp | None = None,
+):
+    if (
+        chaos_app is not None
+        and method == "GET"
+        and url == CHAOS_CHECKOUT_URL
+        and not https_only
+    ):
+        # The exact checkout URL is served in-process and can never open a socket.
+        target = ProbeTarget(
+            httpx.URL(url), "pulseguard.localhost", "pulseguard.localhost"
+        )
+        transport = httpx.ASGITransport(app=chaos_app)
+        headers = None
+    else:
+        target = await validate_probe_url(url, https_only=https_only)
+
+    request_headers = httpx.Headers(headers)
+    request_headers["Host"] = target.host_header
+    request_headers["Accept-Encoding"] = "identity"
+    # A fresh pool keeps TLS identity scoped to this one request.
+    async with (
+        httpx.AsyncClient(
+            timeout=timeout,
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+            event_hooks={"response": [_ignore_redirect_location]},
+        ) as client,
+        client.stream(
+            method,
+            target.url,
+            headers=request_headers,
+            json=json,
+            extensions={"sni_hostname": target.tls_hostname},
+        ) as response,
+    ):
+        if not 200 <= response.status_code <= 599:
+            raise httpx.RemoteProtocolError("Expected a final HTTP response")
+        yield response
+
+
+class ResponseBodyError(ValueError):
+    pass
+
+
+async def read_bounded_body(response: httpx.Response, limit: int) -> bytearray:
+    # A compressed chunk could exceed the limit before HTTPX yields it.
+    if (
+        response.headers.get("content-encoding", "identity").strip().lower()
+        != "identity"
+    ):
+        raise ResponseBodyError("unsupported_content_encoding")
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > limit:
+            raise ResponseBodyError("response_too_large")
+        body.extend(chunk)
+    return body

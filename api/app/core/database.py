@@ -13,6 +13,7 @@ from sqlalchemy import (
     Integer,
     MetaData,
     SmallInteger,
+    String,
     Table,
     Text,
     UniqueConstraint,
@@ -34,6 +35,8 @@ users = Table(
     Column("id", Uuid(), primary_key=True),
     Column("email", Text, nullable=False),
     Column("password_hash", Text, nullable=False),
+    Column("public_slug", String(128)),
+    Column("is_status_public", Boolean, server_default=text("false"), nullable=False),
     Column(
         "created_at",
         _timestamp,
@@ -42,6 +45,7 @@ users = Table(
     ),
     UniqueConstraint("email", name="uq_users_email"),
 )
+Index("uq_users_public_slug", users.c.public_slug, unique=True)
 
 endpoints = Table(
     "monitored_endpoints",
@@ -207,6 +211,79 @@ Index(
     incidents.c.endpoint_id,
     incidents.c.opened_at.desc(),
     incidents.c.id.desc(),
+)
+
+
+alert_channels = Table(
+    "alert_channels",
+    metadata,
+    Column("id", Uuid(), primary_key=True),
+    Column(
+        "user_id", Uuid(), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    ),
+    Column("channel_type", Text, nullable=False),
+    Column("name", Text, nullable=False),
+    Column("target_url_or_token", Text, nullable=False),
+    Column("telegram_chat_id", Text),
+    Column("is_active", Boolean, server_default=text("true"), nullable=False),
+    Column(
+        "created_at",
+        _timestamp,
+        server_default=text("CURRENT_TIMESTAMP"),
+        nullable=False,
+    ),
+    CheckConstraint(
+        "channel_type IN ('discord', 'slack', 'telegram', 'expo_push', 'webhook')",
+        name="ck_alert_channels_type",
+    ),
+    CheckConstraint(
+        "(channel_type = 'telegram') = (telegram_chat_id IS NOT NULL)",
+        name="ck_alert_channels_telegram_chat",
+    ),
+)
+Index("ix_alert_channels_owner", alert_channels.c.user_id, alert_channels.c.is_active)
+
+alert_deliveries = Table(
+    "alert_deliveries",
+    metadata,
+    Column("id", Uuid(), primary_key=True),
+    Column("incident_id", Uuid(), ForeignKey("incidents.id", ondelete="RESTRICT")),
+    Column(
+        "channel_id",
+        Uuid(),
+        ForeignKey("alert_channels.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    Column("event_type", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("http_status", SmallInteger),
+    Column("latency_ms", Integer, nullable=False),
+    Column("error_message", Text),
+    Column(
+        "created_at",
+        _timestamp,
+        server_default=text("CURRENT_TIMESTAMP"),
+        nullable=False,
+    ),
+    CheckConstraint(
+        "event_type IN ('incident_opened', 'incident_resolved', 'test')",
+        name="ck_alert_deliveries_event",
+    ),
+    CheckConstraint(
+        "(event_type = 'test') = (incident_id IS NULL)",
+        name="ck_alert_deliveries_incident",
+    ),
+    CheckConstraint("status IN ('sent', 'failed')", name="ck_alert_deliveries_status"),
+    CheckConstraint(
+        "http_status BETWEEN 200 AND 599", name="ck_alert_deliveries_http_status"
+    ),
+    CheckConstraint("latency_ms >= 0", name="ck_alert_deliveries_latency"),
+)
+Index(
+    "ix_alert_deliveries_history",
+    alert_deliveries.c.incident_id,
+    alert_deliveries.c.created_at.desc(),
+    alert_deliveries.c.id.desc(),
 )
 
 

@@ -20,8 +20,11 @@ from ..core.security import (
     verify_password,
 )
 from ..schemas import Credentials, RegisterRequest, TokenResponse, UserResponse
+from ..services.url_guard import CHAOS_CHECKOUT_URL
+from .chaos import CHECKOUT_CONTRACT
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+_CHAOS_SAMPLE = ("Chaos Lab checkout", CHAOS_CHECKOUT_URL, CHECKOUT_CONTRACT)
 _DEMO_SAMPLES = (
     ("Example website", "https://example.com/", None),
     (
@@ -33,8 +36,44 @@ _DEMO_SAMPLES = (
             "required": ["current_user_url"],
         },
     ),
+    _CHAOS_SAMPLE,
 )
 DEMO_TARGETS = frozenset(url for _, url, _ in _DEMO_SAMPLES)
+
+
+def _demo_endpoint(user_id, now, sample):
+    name, url, contract = sample
+    return {
+        "id": uuid4(),
+        "user_id": user_id,
+        "name": name,
+        "url": url,
+        "expected_status": 200,
+        "body_contract": contract,
+        "next_due_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+async def _seed_chaos_for_existing_demo(database, user_id):
+    async with database.begin() as connection:
+        await connection.execute(
+            select(users.c.id).where(users.c.id == user_id).with_for_update()
+        )
+        existing = await connection.scalar(
+            select(endpoints.c.id)
+            .where(
+                endpoints.c.user_id == user_id, endpoints.c.url == CHAOS_CHECKOUT_URL
+            )
+            .limit(1)
+        )
+        if existing is None:
+            await connection.execute(
+                endpoints.insert().values(
+                    **_demo_endpoint(user_id, datetime.now(UTC), _CHAOS_SAMPLE)
+                )
+            )
 
 
 @router.post("/register", status_code=201)
@@ -102,6 +141,7 @@ async def demo(
     if credentials is not None:
         user = await get_current_user(request, credentials, database)
         if user.email.endswith(DEMO_EMAIL_SUFFIX):
+            await _seed_chaos_for_existing_demo(database, user.id)
             return create_access_token(user.id, secret)
 
     request.app.state.auth_rate_limits.check(request, "demo", 5)
@@ -118,19 +158,6 @@ async def demo(
         )
         await connection.execute(
             endpoints.insert(),
-            [
-                {
-                    "id": uuid4(),
-                    "user_id": user_id,
-                    "name": name,
-                    "url": url,
-                    "expected_status": 200,
-                    "body_contract": contract,
-                    "next_due_at": now,
-                    "created_at": now,
-                    "updated_at": now,
-                }
-                for name, url, contract in _DEMO_SAMPLES
-            ],
+            [_demo_endpoint(user_id, now, sample) for sample in _DEMO_SAMPLES],
         )
     return create_access_token(user_id, secret)

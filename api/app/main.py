@@ -13,7 +13,8 @@ from starlette.types import ASGIApp
 from .core.database import async_database_url
 from .core.http import APIRequestLimits
 from .core.security import AuthRateLimits
-from .routers import auth, cron, endpoints, incidents
+from .routers import alerts, auth, chaos, cron, endpoints, incidents, public_status
+from .services.alert_dispatcher import AlertDispatcher
 from .services.probe_runner import ProbeRunner
 
 
@@ -57,6 +58,7 @@ def create_app(
     jwt_secret: str | None = None,
     cron_secret: str | None = None,
     probe_transport: httpx.AsyncBaseTransport | None = None,
+    alert_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     url = os.getenv("DATABASE_URL")
     own_database = (
@@ -84,9 +86,19 @@ def create_app(
     application.state.cron_secret = (
         os.getenv("CRON_SECRET") if cron_secret is None else cron_secret
     )
-    application.state.probe_runner = (
-        ProbeRunner(engine, transport=probe_transport) if engine is not None else None
-    )
+    application.state.chaos_mode = "healthy"
+    application.state.probe_transport = probe_transport
+    application.state.alert_dispatcher = None
+    application.state.probe_runner = None
+    if engine is not None:
+        dispatcher = AlertDispatcher(engine, transport=alert_transport)
+        application.state.alert_dispatcher = dispatcher
+        application.state.probe_runner = ProbeRunner(
+            engine,
+            transport=probe_transport,
+            alert_dispatcher=dispatcher,
+            chaos_app=application,
+        )
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(
@@ -108,6 +120,9 @@ def create_app(
         endpoints.router,
         endpoints.checks_router,
         incidents.router,
+        alerts.router,
+        chaos.router,
+        public_status.router,
         cron.router,
     ):
         application.include_router(router, prefix="/api/v1")

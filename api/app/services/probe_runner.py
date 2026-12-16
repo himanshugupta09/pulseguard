@@ -3,21 +3,28 @@ import json
 import math
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from time import perf_counter_ns
-from typing import Any, Literal
+from typing import Literal
 from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from starlette.background import BackgroundTasks
+from starlette.types import ASGIApp
 
 from ..core.database import check_runs as _runs
 from ..core.database import endpoints as _endpoints
 from ..core.database import incidents as _incidents
 from ..core.database import utc_timestamp
-from .contract_diff import MAX_CONTRACT_DEPTH, DriftIssue, iter_contract_issues
-from .url_guard import ProbeTargetError, validate_probe_url
+from .alert_dispatcher import Alert, AlertDispatcher
+from .contract_diff import DriftIssue, decode_payload, iter_contract_issues
+from .url_guard import (
+    ProbeTargetError,
+    ResponseBodyError,
+    open_guarded_response,
+    read_bounded_body,
+)
 
 _MAX_DIFFERENCES = 100
 _MAX_DIAGNOSTIC_BYTES = 64 * 1024
@@ -61,52 +68,8 @@ class _Reservation:
     body_contract: dict | None
     strict_mode: bool
     interval_seconds: int
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
-    obj: dict = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError("Duplicate JSON object key")
-        # These keys cannot be persisted as JSONB drift paths.
-        if "\x00" in key:
-            raise ValueError("JSON object key contains a null character")
-        key.encode("utf-8")
-        obj[key] = value
-    return obj
-
-
-def _reject_constant(value: str) -> Any:
-    raise ValueError(f"Invalid JSON constant: {value}")
-
-
-def _decode_payload(body: bytearray) -> Any:
-    payload = json.loads(
-        body,
-        object_pairs_hook=_unique_object,
-        parse_constant=_reject_constant,
-        parse_float=Decimal,
-        parse_int=Decimal,
-    )
-    _check_depth(payload, 0)
-    return payload
-
-
-def _check_depth(value: Any, depth: int) -> None:
-    if depth > MAX_CONTRACT_DEPTH:
-        raise ValueError("Response JSON exceeds the supported nesting depth")
-    if isinstance(value, dict):
-        value = value.values()
-    elif not isinstance(value, list):
-        return
-    for child in value:
-        _check_depth(child, depth + 1)
-
-
-async def _ignore_redirect_location(response: httpx.Response) -> None:
-    # HTTPX otherwise constructs a next request from Location even with redirects disabled.
-    if response.is_redirect:
-        response.headers.pop("Location", None)
+    user_id: UUID | None
+    name: str | None
 
 
 class ProbeRunner:
@@ -117,6 +80,8 @@ class ProbeRunner:
         timeout: float = 10.0,
         max_body_bytes: int = 1_048_576,
         transport: httpx.AsyncBaseTransport | None = None,
+        alert_dispatcher: AlertDispatcher | None = None,
+        chaos_app: ASGIApp | None = None,
     ) -> None:
         if not math.isfinite(timeout) or timeout <= 0 or max_body_bytes <= 0:
             raise ValueError(
@@ -126,12 +91,38 @@ class ProbeRunner:
         self._timeout = timeout
         self._max_body_bytes = max_body_bytes
         self._transport = transport
+        self._alerts = alert_dispatcher
+        self._chaos_app = chaos_app
 
-    async def run(self, endpoint_id: UUID, *, trigger: Trigger = "manual") -> CheckRun:
+    async def run(
+        self,
+        endpoint_id: UUID,
+        *,
+        trigger: Trigger = "manual",
+        background_tasks: BackgroundTasks | None = None,
+    ) -> CheckRun:
         reservation = await self._reserve(endpoint_id, trigger)
         run = await self._probe(reservation, trigger)
         transition = await self._finalize(reservation, run)
-        return replace(run, incident_transition=transition)
+        if transition is None:
+            return run
+        state, incident_id = transition
+        if self._alerts is not None and reservation.user_id is not None:
+            alert = Alert(
+                "incident_opened" if state == "opened" else "incident_resolved",
+                reservation.name or "Monitored endpoint",
+                run.finished_at,
+                incident_id,
+                run.endpoint_id,
+                run.observed_status,
+            )
+            if background_tasks is None:
+                await self._alerts.dispatch(reservation.user_id, alert)
+            else:
+                background_tasks.add_task(
+                    self._alerts.dispatch, reservation.user_id, alert
+                )
+        return replace(run, incident_transition=state)
 
     async def _reserve(self, endpoint_id: UUID, trigger: Trigger) -> _Reservation:
         async with self._database.begin() as connection:
@@ -177,6 +168,8 @@ class ProbeRunner:
                 row.body_contract,
                 row.strict_mode,
                 row.interval_seconds,
+                row.user_id,
+                row.name,
             )
 
     async def _probe(self, reservation: _Reservation, trigger: Trigger) -> CheckRun:
@@ -188,30 +181,13 @@ class ProbeRunner:
         error_code = None
         try:
             async with asyncio.timeout(self._timeout):
-                target = await validate_probe_url(reservation.url)
-                # A fresh connection pool keeps TLS identity scoped to this one request.
-                async with (
-                    httpx.AsyncClient(
-                        timeout=self._timeout,
-                        transport=self._transport,
-                        trust_env=False,
-                        follow_redirects=False,
-                        event_hooks={"response": [_ignore_redirect_location]},
-                    ) as client,
-                    client.stream(
-                        "GET",
-                        target.url,
-                        headers={
-                            "Host": target.host_header,
-                            "Accept-Encoding": "identity",
-                        },
-                        extensions={"sni_hostname": target.tls_hostname},
-                    ) as response,
-                ):
-                    if not 200 <= response.status_code <= 599:
-                        raise httpx.RemoteProtocolError(
-                            "Expected a final HTTP response"
-                        )
+                async with open_guarded_response(
+                    "GET",
+                    reservation.url,
+                    timeout=self._timeout,
+                    transport=self._transport,
+                    chaos_app=self._chaos_app,
+                ) as response:
                     observed_status = response.status_code
                     if observed_status != reservation.expected_status:
                         differences.append(
@@ -262,19 +238,12 @@ class ProbeRunner:
     async def _body_diff(
         self, response: httpx.Response, contract: dict, strict: bool, limit: int
     ) -> tuple[list[DriftIssue], str | None, bool]:
-        # A compressed chunk could expand past the size limit before HTTPX yields it.
-        if (
-            response.headers.get("content-encoding", "identity").strip().lower()
-            != "identity"
-        ):
-            return [], "unsupported_content_encoding", False
-        body = bytearray()
-        async for chunk in response.aiter_bytes():
-            if len(body) + len(chunk) > self._max_body_bytes:
-                return [], "response_too_large", False
-            body.extend(chunk)
         try:
-            payload = _decode_payload(body)
+            body = await read_bounded_body(response, self._max_body_bytes)
+        except ResponseBodyError as exc:
+            return [], str(exc), False
+        try:
+            payload = decode_payload(body)
         except (ValueError, ArithmeticError, RecursionError):
             return [DriftIssue("invalid_json", "")], None, False
         issues: list[DriftIssue] = []
@@ -288,7 +257,7 @@ class ProbeRunner:
 
     async def _finalize(
         self, reservation: _Reservation, run: CheckRun
-    ) -> IncidentTransition | None:
+    ) -> tuple[IncidentTransition, UUID] | None:
         async with self._database.begin() as connection:
             release = (
                 _endpoints.update()
@@ -321,7 +290,7 @@ class ProbeRunner:
 
 async def _update_incident(
     connection: AsyncConnection, run: CheckRun
-) -> IncidentTransition | None:
+) -> tuple[IncidentTransition, UUID] | None:
     incident = (
         await connection.execute(
             select(_incidents.c.id, _incidents.c.opened_at).where(
@@ -332,16 +301,17 @@ async def _update_incident(
     ).one_or_none()
     if incident is None:
         if run.outcome != "passed":
+            incident_id = uuid4()
             await connection.execute(
                 _incidents.insert().values(
-                    id=uuid4(),
+                    id=incident_id,
                     endpoint_id=run.endpoint_id,
                     opened_by_check_run_id=run.id,
                     last_failed_check_run_id=run.id,
                     opened_at=run.finished_at,
                 )
             )
-            return "opened"
+            return "opened", incident_id
         return None
 
     update_incident = _incidents.update().where(_incidents.c.id == incident.id)
@@ -353,6 +323,6 @@ async def _update_incident(
                 resolution_reason="recovered",
             )
         )
-        return "resolved"
+        return "resolved", incident.id
     await connection.execute(update_incident.values(last_failed_check_run_id=run.id))
     return None
