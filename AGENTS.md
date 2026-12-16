@@ -6,6 +6,7 @@ PulseGuard is an API Contract & Outage Sentinel. It probes monitored HTTP endpoi
 
 - `api/` contains the Python 3.12 backend. It uses FastAPI, async SQLAlchemy 2.0, Alembic, PostgreSQL, httpx, Pydantic v2, and pytest.
 - `mobile/` contains the TypeScript React Native client. It uses Expo Router and targets both Android APK and Expo Web.
+- `mcp_server/` connects Codex to the authenticated PulseGuard API. Follow [the setup guide](mcp_server/README.md) to register `pulseguard`. Start with `list_open_incidents` and `get_incident_contract_diff`, then use the [incident-triage skill](.agents/skills/incident-triage/SKILL.md) for a regression test and repair. Run `trigger_verification_probe` for an authorized live check. Reserve `set_chaos_mode` for demos.
 - `docs/ARCHITECTURE.md` defines the planned data model, contract comparison, and API. `CODEX_EVIDENCE.md` tracks the build lifecycle.
 
 ## Engineering rules

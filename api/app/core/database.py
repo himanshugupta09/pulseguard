@@ -175,6 +175,18 @@ incidents = Table(
     Column("opened_at", _timestamp, nullable=False),
     Column("resolved_at", _timestamp),
     Column("resolution_reason", Text),
+    Column("severity", Text),
+    Column("ai_summary", Text),
+    Column("client_impact", Text),
+    Column("repro_curl", Text),
+    Column("repro_pytest", Text),
+    Column("codex_repair_prompt", Text),
+    Column("triage_provider", Text),
+    CheckConstraint("severity IN ('P1', 'P2', 'P3')", name="ck_incidents_severity"),
+    CheckConstraint(
+        "triage_provider IN ('gemini', 'groq', 'deterministic')",
+        name="ck_incidents_triage_provider",
+    ),
     *(
         ForeignKeyConstraint(
             ["endpoint_id", f"{role}_check_run_id"],

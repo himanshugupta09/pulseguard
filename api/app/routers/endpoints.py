@@ -21,6 +21,7 @@ from ..schemas import (
     InferContractRequest,
     InferContractResponse,
     Page,
+    ProbeResponse,
     UserResponse,
     validate_status_contract,
 )
@@ -253,7 +254,7 @@ async def _manual_check(
         ) from exc
 
 
-@router.post("/{endpoint_id}/check", status_code=201, response_model=CheckRunResponse)
+@router.post("/{endpoint_id}/check", status_code=201, response_model=ProbeResponse)
 async def run_endpoint_check(
     endpoint_id: UUID, user: CurrentUser, database: Database, request: Request
 ):
