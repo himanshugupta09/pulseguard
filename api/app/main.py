@@ -59,6 +59,7 @@ def create_app(
     cron_secret: str | None = None,
     probe_transport: httpx.AsyncBaseTransport | None = None,
     alert_transport: httpx.AsyncBaseTransport | None = None,
+    triage_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     url = os.getenv("DATABASE_URL")
     own_database = (
@@ -88,6 +89,7 @@ def create_app(
     )
     application.state.chaos_mode = "healthy"
     application.state.probe_transport = probe_transport
+    application.state.triage_transport = triage_transport
     application.state.alert_dispatcher = None
     application.state.probe_runner = None
     if engine is not None:
@@ -97,6 +99,7 @@ def create_app(
             engine,
             transport=probe_transport,
             alert_dispatcher=dispatcher,
+            triage_transport=triage_transport,
             chaos_app=application,
         )
 

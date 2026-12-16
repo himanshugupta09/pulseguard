@@ -15,6 +15,12 @@ from app.main import create_app
 _ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def offline_triage(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+
+
 @pytest_asyncio.fixture
 async def database():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -50,6 +56,8 @@ def upstream(monkeypatch):
             "exp.host": ["104.18.20.17"],
             "api.telegram.org": ["149.154.167.220"],
             "hooks.slack.com": ["3.93.218.146"],
+            "generativelanguage.googleapis.com": ["142.250.190.10"],
+            "api.groq.com": ["104.18.1.10"],
         }.get(host, [])
         if not addresses:
             raise socket.gaierror(socket.EAI_NONAME, "Unknown mock hostname")
@@ -82,6 +90,7 @@ def milestone_app(database, upstream):
         cron_secret="c" * 32,
         probe_transport=transport,
         alert_transport=transport,
+        triage_transport=transport,
     )
 
 

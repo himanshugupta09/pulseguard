@@ -17,6 +17,7 @@ from ..core.database import check_runs as _runs
 from ..core.database import endpoints as _endpoints
 from ..core.database import incidents as _incidents
 from ..core.database import utc_timestamp
+from .ai_triage import deterministic_triage, enrich_opening
 from .alert_dispatcher import Alert, AlertDispatcher
 from .contract_diff import DriftIssue, decode_payload, iter_contract_issues
 from .url_guard import (
@@ -81,6 +82,7 @@ class ProbeRunner:
         max_body_bytes: int = 1_048_576,
         transport: httpx.AsyncBaseTransport | None = None,
         alert_dispatcher: AlertDispatcher | None = None,
+        triage_transport: httpx.AsyncBaseTransport | None = None,
         chaos_app: ASGIApp | None = None,
     ) -> None:
         if not math.isfinite(timeout) or timeout <= 0 or max_body_bytes <= 0:
@@ -92,6 +94,7 @@ class ProbeRunner:
         self._max_body_bytes = max_body_bytes
         self._transport = transport
         self._alerts = alert_dispatcher
+        self._triage_transport = triage_transport
         self._chaos_app = chaos_app
 
     async def run(
@@ -121,6 +124,15 @@ class ProbeRunner:
             else:
                 background_tasks.add_task(
                     self._alerts.dispatch, reservation.user_id, alert
+                )
+        if state == "opened":
+            if background_tasks is None:
+                await enrich_opening(
+                    self._database, incident_id, self._triage_transport
+                )
+            else:
+                background_tasks.add_task(
+                    enrich_opening, self._database, incident_id, self._triage_transport
                 )
         return replace(run, incident_transition=state)
 
@@ -309,6 +321,13 @@ async def _update_incident(
                     opened_by_check_run_id=run.id,
                     last_failed_check_run_id=run.id,
                     opened_at=run.finished_at,
+                    **deterministic_triage(
+                        run.endpoint_id,
+                        run.expected_status,
+                        run.observed_status,
+                        run.error_code,
+                        [asdict(issue) for issue in run.differences],
+                    ),
                 )
             )
             return "opened", incident_id

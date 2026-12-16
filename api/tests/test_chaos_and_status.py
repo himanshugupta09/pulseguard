@@ -47,6 +47,7 @@ async def test_chaos_http_200_drift_opens_and_recovers_incident(milestone_client
     await client.post("chaos/mode", headers=headers, json={"mode": "healthy"})
     recovered = (await client.post(check_url, headers=headers)).json()
     assert recovered["outcome"] == "passed"
+    assert recovered["incident_transition"] == "resolved"
     incident = await client.get(f"incidents/{incident['id']}", headers=headers)
     assert incident.json()["resolution_reason"] == "recovered"
 

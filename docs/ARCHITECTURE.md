@@ -72,6 +72,12 @@ Index `(endpoint_id, finished_at DESC, id DESC)` for check history. Add a unique
 | `opened_at` | `timestamptz` | Completion time of the first failing run. |
 | `resolved_at` | `timestamptz`, nullable | Resolution time. SQL `NULL` means open. |
 | `resolution_reason` | `text`, nullable | `recovered` for a passing check, `endpoint_archived` on archive, or `manual` for an owner resolution. SQL `NULL` while open. |
+| `severity` | `text`, nullable | `P1`, `P2`, or `P3`. |
+| `ai_summary`, `client_impact` | `text`, nullable | Diagnosis and likely impact on clients. |
+| `repro_curl`, `repro_pytest`, `codex_repair_prompt` | `text`, nullable | Locally generated reproduction and repair instructions. |
+| `triage_provider` | `text`, nullable | `gemini`, `groq`, or `deterministic`. |
+
+The opening transaction stores a deterministic diagnosis. With `GEMINI_API_KEY` configured, Incident Commander tries Gemini first. It can use Groq with `GROQ_API_KEY` if Gemini is unavailable. Each request has a five-second deadline and uses the outbound URL guard. Providers receive only HTTP statuses, error codes and bounded type differences. Repeated failing checks update the incident's latest run. On-demand diagnosis uses that run. Incidents predating revision `0003` receive a deterministic assessment on read until a diagnosis is saved.
 
 Use composite foreign keys `(endpoint_id, <check_run_id>)` to `check_runs(endpoint_id, id)` for all three run references. Index `(endpoint_id, opened_at DESC, id DESC)` for history. A partial unique index on `endpoint_id` where `resolved_at IS NULL` enforces one open incident per endpoint. Require a resolution timestamp and reason together. A recovery requires a resolving run ID. Archiving and manual resolution leave it empty.
 
@@ -125,6 +131,8 @@ Requests and responses use JSON except empty responses. Registration and login a
 | `GET /api/v1/checks/{check_run_id}` | Return `200` with run details and contract differences. |
 | `GET /api/v1/incidents` | Accept optional `endpoint_id` and `status` filters. `status` is `open` or `resolved`. Return `200` with paginated incidents ordered by opening time, newest first. |
 | `GET /api/v1/incidents/{incident_id}` | Return `200` with incident state and related check run IDs. |
+| `POST /api/v1/incidents/{incident_id}/diagnose` | Refresh the owned incident's diagnosis and return the incident. |
+| `GET /api/v1/incidents/{incident_id}/export/github-issue` | Return `title`, Markdown `body`, and a GitHub issue creation `url`. The optional `repository` parameter accepts `owner/repo` and defaults to `himanshugupta09/pulseguard`. For large exports, paste the returned body into the linked form. |
 | `POST /api/v1/incidents/{incident_id}/resolve` | Resolve an open incident as `manual`. Return `200` with the incident. Repeating the request returns the existing resolution. |
 | `POST /api/v1/cron/run-due` | Require `X-Cron-Secret`. Accept no request body. Return `200` with `checked`, `passed`, `failed`, `incidents_opened`, and `incidents_resolved`, plus `completed_count` as an alias of `checked`. |
 | `GET /api/v1/alerts/channels` | Return the owner's paginated channel metadata. |

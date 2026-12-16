@@ -20,6 +20,7 @@ from pydantic import (
 )
 
 from .core.database import utc_timestamp
+from .services.ai_triage import Provider, Severity
 from .services.alert_dispatcher import AlertEvent, ChannelType, DeliveryErrorCode
 from .services.contract_diff import MAX_CONTRACT_DEPTH
 from .services.url_guard import CHAOS_CHECKOUT_URL, validate_probe_url
@@ -233,6 +234,10 @@ class CheckRunResponse(ResponseModel):
     error_code: str | None
 
 
+class ProbeResponse(CheckRunResponse):
+    incident_transition: Literal["opened", "resolved"] | None
+
+
 class IncidentResponse(ResponseModel):
     id: UUID
     endpoint_id: UUID
@@ -242,11 +247,33 @@ class IncidentResponse(ResponseModel):
     opened_at: Timestamp
     resolved_at: Timestamp | None
     resolution_reason: Literal["recovered", "endpoint_archived", "manual"] | None
+    severity: Severity | None
+    ai_summary: str | None
+    client_impact: str | None
+    repro_curl: str | None
+    repro_pytest: str | None
+    codex_repair_prompt: str | None
+    triage_provider: Provider | None
 
     @computed_field
     @property
     def status(self) -> IncidentStatus:
         return "open" if self.resolved_at is None else "resolved"
+
+
+class IncidentDetails(IncidentResponse):
+    endpoint_url: str
+
+    @field_validator("endpoint_url")
+    @classmethod
+    def omit_query(cls, value: str) -> str:
+        return value.partition("?")[0]
+
+
+class GitHubIssue(ResponseModel):
+    title: str
+    body: str
+    url: str
 
 
 class CronRunSummary(ResponseModel):

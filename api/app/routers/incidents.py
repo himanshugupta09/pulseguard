@@ -2,13 +2,27 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from sqlalchemy import select
 
-from ..core.database import alert_deliveries, endpoints, incidents, utc_timestamp
+from ..core.database import (
+    alert_deliveries,
+    check_runs,
+    endpoints,
+    incidents,
+    utc_timestamp,
+)
 from ..core.pagination import PageCursor, PageLimit, load_page
 from ..core.security import CurrentUser, Database
-from ..schemas import AlertDeliveryResponse, IncidentResponse, IncidentStatus, Page
+from ..schemas import (
+    AlertDeliveryResponse,
+    GitHubIssue,
+    IncidentDetails,
+    IncidentResponse,
+    IncidentStatus,
+    Page,
+)
+from ..services.ai_triage import deterministic_triage, diagnose, github_issue
 from .endpoints import _owned_endpoint
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
@@ -16,13 +30,40 @@ router = APIRouter(prefix="/incidents", tags=["incidents"])
 
 def _owned_incidents(user_id: UUID):
     return (
-        select(incidents)
+        select(incidents, endpoints.c.url.label("endpoint_url"))
         .join(endpoints, endpoints.c.id == incidents.c.endpoint_id)
         .where(endpoints.c.user_id == user_id)
     )
 
 
-@router.get("", response_model=Page[IncidentResponse])
+async def _details(database, rows) -> list[IncidentDetails]:
+    # Pre-migration incidents have no saved diagnosis. Reading them must stay offline.
+    missing = [
+        row.last_failed_check_run_id for row in rows if row.triage_provider is None
+    ]
+    fallback = {}
+    if missing:
+        async with database.connect() as connection:
+            runs = await connection.execute(
+                select(check_runs).where(check_runs.c.id.in_(missing))
+            )
+            for run in runs.mappings():
+                fallback[run.id] = deterministic_triage(
+                    run.endpoint_id,
+                    run.expected_status,
+                    run.observed_status,
+                    run.error_code,
+                    run.differences,
+                )
+    return [
+        IncidentDetails.model_validate(
+            {**row, **fallback.get(row.last_failed_check_run_id, {})}
+        )
+        for row in rows
+    ]
+
+
+@router.get("", response_model=Page[IncidentDetails])
 async def list_incidents(
     user: CurrentUser,
     database: Database,
@@ -42,12 +83,14 @@ async def list_incidents(
             if status == "open"
             else incidents.c.resolved_at.is_not(None)
         )
-    return await load_page(
+    page = await load_page(
         database, query, incidents.c.opened_at, incidents.c.id, limit, cursor
     )
+    page["items"] = await _details(database, page["items"])
+    return page
 
 
-@router.get("/{incident_id}", response_model=IncidentResponse)
+@router.get("/{incident_id}", response_model=IncidentDetails)
 async def get_incident(incident_id: UUID, user: CurrentUser, database: Database):
     async with database.connect() as connection:
         row = (
@@ -61,7 +104,41 @@ async def get_incident(incident_id: UUID, user: CurrentUser, database: Database)
         )
     if row is None:
         raise HTTPException(404, "Incident not found")
-    return row
+    return (await _details(database, [row]))[0]
+
+
+@router.post("/{incident_id}/diagnose", response_model=IncidentDetails)
+async def diagnose_incident(
+    incident_id: UUID, user: CurrentUser, database: Database, request: Request
+):
+    await get_incident(incident_id, user, database)
+    await diagnose(database, incident_id, transport=request.app.state.triage_transport)
+    return await get_incident(incident_id, user, database)
+
+
+@router.get("/{incident_id}/export/github-issue", response_model=GitHubIssue)
+async def export_github_issue(
+    incident_id: UUID,
+    user: CurrentUser,
+    database: Database,
+    repository: Annotated[
+        str, Query(pattern=r"^[\w.-]+/[\w.-]+$", max_length=150)
+    ] = "himanshugupta09/pulseguard",
+):
+    incident = await get_incident(incident_id, user, database)
+    async with database.connect() as connection:
+        run = (
+            (
+                await connection.execute(
+                    select(check_runs).where(
+                        check_runs.c.id == incident.last_failed_check_run_id
+                    )
+                )
+            )
+            .mappings()
+            .one()
+        )
+    return github_issue(incident, run, repository)
 
 
 @router.get("/{incident_id}/deliveries", response_model=Page[AlertDeliveryResponse])
