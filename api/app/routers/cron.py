@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from sqlalchemy import and_, or_, select
 
 from ..core.database import endpoints, users, utc_timestamp
@@ -16,7 +16,9 @@ _MAX_PER_INVOCATION = 10
 
 
 @router.post("/run-due")
-async def run_due(database: Database, request: Request) -> CronRunSummary:
+async def run_due(
+    database: Database, request: Request, background_tasks: BackgroundTasks
+) -> CronRunSummary:
     cutoff = datetime.now(UTC)
     due_at = endpoints.c.next_due_at
     key = endpoints.c.id
@@ -50,7 +52,7 @@ async def run_due(database: Database, request: Request) -> CronRunSummary:
         for endpoint_id, _ in candidates:
             try:
                 run = await request.app.state.probe_runner.run(
-                    endpoint_id, trigger="scheduled"
+                    endpoint_id, trigger="scheduled", background_tasks=background_tasks
                 )
             except ProbeUnavailable:
                 continue

@@ -3,17 +3,13 @@ import secrets
 import socket
 from collections import deque
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from uuid import UUID
 
 import httpx
 import jwt
 import pytest
 import pytest_asyncio
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import select
 
 from app.core.database import endpoints, users
 from app.main import create_app
@@ -21,7 +17,6 @@ from app.routers import auth, cron
 
 pytestmark = pytest.mark.asyncio
 
-_ROOT = Path(__file__).resolve().parents[1]
 _PREFIX = "/api/v1"
 _PASSWORD = "test-only passphrase"
 _ENDPOINT = {
@@ -34,29 +29,6 @@ _ENDPOINT = {
         "required": ["ok"],
     },
 }
-
-
-@pytest_asyncio.fixture
-async def database():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-
-    @event.listens_for(engine.sync_engine, "connect")
-    def enable_foreign_keys(connection, _record):
-        cursor = connection.cursor()
-        cursor.execute("PRAGMA foreign_keys = ON")
-        cursor.close()
-
-    def migrate(connection):
-        config = Config(str(_ROOT / "alembic.ini"))
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
-
-    try:
-        async with engine.begin() as connection:
-            await connection.run_sync(migrate)
-        yield engine
-    finally:
-        await engine.dispose()
 
 
 @pytest.fixture
@@ -192,7 +164,7 @@ async def test_auth_demo_isolates_accounts_and_reuses_valid_demo_session(
     second_items = (await client.get("endpoints", headers=second_headers)).json()[
         "items"
     ]
-    assert len(first_items) == len(second_items) == 2
+    assert len(first_items) == len(second_items) == 3
     assert {item["id"] for item in first_items}.isdisjoint(
         item["id"] for item in second_items
     )
@@ -220,14 +192,19 @@ async def test_owner_scoped_crud_pagination_and_check_history(client, replies):
     path = f"endpoints/{endpoint['id']}"
     assert endpoint["user_id"] == owner["id"]
     assert "lease_token" not in endpoint
+    newest, oldest = sorted(
+        (endpoint, second),
+        key=lambda item: (datetime.fromisoformat(item["created_at"]), item["id"]),
+        reverse=True,
+    )
     listing = await client.get("endpoints", headers=owner_headers, params={"limit": 1})
-    assert [item["id"] for item in listing.json()["items"]] == [second["id"]]
+    assert [item["id"] for item in listing.json()["items"]] == [newest["id"]]
     next_page = await client.get(
         "endpoints",
         headers=owner_headers,
         params={"limit": 1, "cursor": listing.json()["next_cursor"]},
     )
-    assert [item["id"] for item in next_page.json()["items"]] == [endpoint["id"]]
+    assert [item["id"] for item in next_page.json()["items"]] == [oldest["id"]]
     assert next_page.json()["next_cursor"] is None
     assert (await client.get("endpoints", headers=other_headers)).json()["items"] == []
 

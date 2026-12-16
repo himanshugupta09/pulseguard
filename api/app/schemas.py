@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, get_args
 from uuid import UUID
 
 from pydantic import (
@@ -19,8 +20,9 @@ from pydantic import (
 )
 
 from .core.database import utc_timestamp
+from .services.alert_dispatcher import AlertEvent, ChannelType, DeliveryErrorCode
 from .services.contract_diff import MAX_CONTRACT_DEPTH
-from .services.url_guard import validate_probe_url
+from .services.url_guard import CHAOS_CHECKOUT_URL, validate_probe_url
 
 
 class RequestModel(BaseModel):
@@ -150,7 +152,7 @@ class _EndpointRequest(RequestModel):
     url: EndpointURL | None = None
 
     async def validate_url(self) -> None:
-        if self.url is not None:
+        if self.url is not None and self.url != CHAOS_CHECKOUT_URL:
             async with asyncio.timeout(3):
                 await validate_probe_url(self.url)
 
@@ -258,6 +260,131 @@ class CronRunSummary(ResponseModel):
     @property
     def completed_count(self) -> int:
         return self.checked
+
+
+class AlertChannelCreate(RequestModel):
+    channel_type: ChannelType
+    name: EndpointName
+    target_url_or_token: EndpointURL
+    telegram_chat_id: (
+        Annotated[
+            str,
+            StringConstraints(pattern=r"^(-?[0-9]+|@[A-Za-z0-9_]+)$", max_length=64),
+        ]
+        | None
+    ) = None
+    is_active: bool = True
+
+    @model_validator(mode="after")
+    def validate_chat_id(self) -> Self:
+        if (self.channel_type == "telegram") != (self.telegram_chat_id is not None):
+            raise ValueError("Only Telegram channels require a chat ID")
+        return self
+
+
+class AlertChannelResponse(ResponseModel):
+    id: UUID
+    channel_type: ChannelType
+    name: str
+    is_active: bool
+    created_at: Timestamp
+
+
+_DELIVERY_ERROR_CODES = frozenset(get_args(DeliveryErrorCode))
+
+
+def _public_delivery_error(value: str | None) -> str | None:
+    if value is None or value in _DELIVERY_ERROR_CODES:
+        return value
+    return "delivery_error"
+
+
+class AlertDeliveryResponse(ResponseModel):
+    id: UUID
+    incident_id: UUID | None
+    channel_id: UUID
+    event_type: AlertEvent
+    status: Literal["sent", "failed"]
+    http_status: StatusCode | None
+    latency_ms: int
+    error_message: Annotated[
+        DeliveryErrorCode | None, BeforeValidator(_public_delivery_error)
+    ]
+    created_at: Timestamp
+
+
+_BLOCKED_INFERENCE_HEADERS = {
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "upgrade",
+    "proxy-connection",
+    "proxy-authorization",
+    "keep-alive",
+    "te",
+    "trailer",
+    "expect",
+}
+
+
+class InferContractRequest(RequestModel):
+    url: EndpointURL
+    method: Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] = "GET"
+    headers: Annotated[dict[str, str], Field(max_length=64)] = Field(
+        default_factory=dict
+    )
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def normalize_method(cls, value: Any) -> Any:
+        return value.upper() if isinstance(value, str) else value
+
+    @field_validator("headers")
+    @classmethod
+    def validate_headers(cls, headers: dict[str, str]) -> dict[str, str]:
+        normalized = {}
+        for name, value in headers.items():
+            key = name.lower()
+            if (
+                key in _BLOCKED_INFERENCE_HEADERS
+                or key in normalized
+                or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}", name)
+                or not re.fullmatch(r"[\x20-\x7e]{0,4096}", value)
+                or value != value.strip()
+            ):
+                raise ValueError("Invalid or reserved request header")
+            normalized[key] = value
+        return normalized
+
+
+class InferContractResponse(ResponseModel):
+    expected_status: StatusCode
+    body_contract: dict | None
+    latency_ms: int
+
+
+type PublicHealth = Literal["operational", "degraded", "unknown"]
+
+
+class PublicLatencyBar(ResponseModel):
+    checked_at: Timestamp
+    latency_ms: int
+    passed: bool
+
+
+class PublicEndpointStatus(ResponseModel):
+    name: str
+    status: PublicHealth
+    uptime_percentage: float | None
+    latency_bars: list[PublicLatencyBar]
+
+
+class PublicStatusResponse(ResponseModel):
+    slug: str
+    overall_status: PublicHealth
+    uptime_percentage: float | None
+    endpoints: list[PublicEndpointStatus]
 
 
 class Page[T](ResponseModel):

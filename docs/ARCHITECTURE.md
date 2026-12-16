@@ -13,6 +13,8 @@ Primary keys are UUIDs. Store timestamps as `timestamptz` and return them in UTC
 | `id` | `uuid` | Primary key. |
 | `email` | `text` | Unique. Trim and lowercase before writing or looking up. |
 | `password_hash` | `text` | Argon2id password hash. |
+| `public_slug` | `varchar(128)`, nullable | Unique public status page identifier. |
+| `is_status_public` | `boolean` | Defaults to `false`. Publishing requires a non-null slug and an explicit opt-in. |
 | `created_at` | `timestamptz` | Defaults to the current timestamp. |
 
 The unique index on `email` supports registration and sign-in. See the [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) for Argon2id parameters.
@@ -73,6 +75,12 @@ Index `(endpoint_id, finished_at DESC, id DESC)` for check history. Add a unique
 
 Use composite foreign keys `(endpoint_id, <check_run_id>)` to `check_runs(endpoint_id, id)` for all three run references. Index `(endpoint_id, opened_at DESC, id DESC)` for history. A partial unique index on `endpoint_id` where `resolved_at IS NULL` enforces one open incident per endpoint. Require a resolution timestamp and reason together. A recovery requires a resolving run ID. Archiving and manual resolution leave it empty.
 
+### Alert channels and deliveries
+
+`alert_channels` stores each user's Discord webhook, Slack webhook, Telegram bot token and chat ID, Expo push token, or generic HTTPS webhook. Deletion deactivates a channel and preserves its delivery history. API responses omit channel credentials.
+
+`alert_deliveries` records one attempt per channel for each incident opening, automatic recovery, or test ping. Test pings have a null incident ID. Each row stores the result, any observed HTTP status, elapsed milliseconds, and an optional fixed error code. Scheduled alerts run after the cron response is sent. Each send has a bounded deadline, and delivery is best-effort within the API process. Expo's successful push ticket records provider acceptance.
+
 ## Recursive JSON contract diff
 
 Validate the contract on create or update before storing it. Every descriptor has a `type` of `object`, `array`, `string`, `integer`, `number`, or `boolean`, and an optional `nullable` flag that defaults to `false`. An object has a `properties` map of keys to descriptors and an optional `required` list of unique names from that map. Omit `required` to require no keys. An array has one `items` descriptor applied to each element. Bound descriptor and response nesting depth. Use a SQL-null `body_contract` for status-only checking, including responses with statuses `204`, `205`, and `304`.
@@ -104,7 +112,7 @@ Requests and responses use JSON except empty responses. Registration and login a
 | `POST /api/v1/auth/register` | Create a user. Return `201` with `id`, `email`, and `created_at`, or `409` for an existing email. |
 | `POST /api/v1/auth/login` | Return `200` with the bearer token or `401` for invalid credentials. |
 | `GET /api/v1/auth/me` | Return `200` with the authenticated user's public account fields. |
-| `POST /api/v1/auth/demo` | Return a bearer token for an isolated demo account with two sample endpoints. An existing demo bearer token resumes the same account. |
+| `POST /api/v1/auth/demo` | Return a bearer token for an isolated demo account with the two public samples and a Chaos Lab monitor. An existing demo bearer token resumes the same account and adds the Chaos Lab monitor if it has never been seeded. |
 | `GET /api/v1/endpoints` | Return `200` with a paginated list of the owner's unarchived endpoints, newest first. |
 | `POST /api/v1/endpoints` | Accept `name`, `url`, `expected_status`, and optional `body_contract`, `strict_mode`, `interval_seconds`, and `enabled`. Return `201` with the endpoint. |
 | `GET /api/v1/endpoints/{endpoint_id}` | Return `200` with the endpoint configuration and schedule, or `404` if archived. |
@@ -119,6 +127,17 @@ Requests and responses use JSON except empty responses. Registration and login a
 | `GET /api/v1/incidents/{incident_id}` | Return `200` with incident state and related check run IDs. |
 | `POST /api/v1/incidents/{incident_id}/resolve` | Resolve an open incident as `manual`. Return `200` with the incident. Repeating the request returns the existing resolution. |
 | `POST /api/v1/cron/run-due` | Require `X-Cron-Secret`. Accept no request body. Return `200` with `checked`, `passed`, `failed`, `incidents_opened`, and `incidents_resolved`, plus `completed_count` as an alias of `checked`. |
+| `GET /api/v1/alerts/channels` | Return the owner's paginated channel metadata. |
+| `POST /api/v1/alerts/channels` | Create a channel with `channel_type`, `name`, `target_url_or_token`, and the `telegram_chat_id` for Telegram. Return `201`. |
+| `DELETE /api/v1/alerts/channels/{channel_id}` | Deactivate an owned channel and return `204`. The collection route accepts `channel_id` as a query parameter. |
+| `POST /api/v1/alerts/channels/{channel_id}/test` | Send one test ping to an active owned channel and return the stored delivery result. |
+| `GET /api/v1/incidents/{incident_id}/deliveries` | Return the owner's paginated alert delivery history for the incident. |
+| `POST /api/v1/endpoints/infer-contract` | Make one guarded request with `url`, `method`, and `headers`. Return `expected_status`, `body_contract`, and `latency_ms`. Empty bodies and status-only responses produce a null contract. Return `422` for JSON that cannot be represented by a PulseGuard descriptor. |
+| `GET /api/v1/chaos/checkout` | Return the sample checkout response under the current Chaos Lab mode. |
+| `POST /api/v1/chaos/mode` | Require a bearer token and set `mode` to `healthy`, `schema_drift`, `latency_spike`, or `outage_502`. The mode applies to the current API process. |
+| `GET /api/v1/public/status/{slug}` | Return an opted-in account's overall status and uptime across its latest 24 active endpoint checks. Include display names, endpoint status and uptime, and up to 24 latency bars per endpoint. Unknown and private slugs return `404`. |
+
+The Chaos Lab self-probe recognizes only `GET http://pulseguard.localhost/api/v1/chaos/checkout` and serves the request in-process over ASGI. All network requests go through destination validation, including HTTPS alert destinations and the fixed Expo and Telegram provider URLs. [OWASP SSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
 
 List routes accept `limit` (default 25, maximum 100) and an opaque `cursor`. Return `items` and `next_cursor`, with `null` at the end. Break timestamp ties with descending UUID order. Check and incident history remains owner-accessible for archived endpoints. Keep password hashes and internal lease fields out of API responses.
 

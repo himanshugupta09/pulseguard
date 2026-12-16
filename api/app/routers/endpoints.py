@@ -1,7 +1,9 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import TypeAdapter
 from sqlalchemy import case, select
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -10,21 +12,26 @@ from ..core.database import check_runs, endpoints, incidents, utc_timestamp
 from ..core.pagination import PageCursor, PageLimit, load_page
 from ..core.security import DEMO_EMAIL_SUFFIX, CurrentUser, Database
 from ..schemas import (
+    BodyContract,
     CheckRunRequest,
     CheckRunResponse,
     EndpointCreate,
     EndpointPatch,
     EndpointResponse,
+    InferContractRequest,
+    InferContractResponse,
     Page,
     UserResponse,
     validate_status_contract,
 )
+from ..services.contract_inference import infer_contract
 from ..services.probe_runner import ProbeUnavailable
 from ..services.url_guard import ProbeTargetError
 from .auth import DEMO_TARGETS
 
 router = APIRouter(prefix="/endpoints", tags=["endpoints"])
 checks_router = APIRouter(prefix="/checks", tags=["checks"])
+_inferred_contract = TypeAdapter(BodyContract | None)
 
 
 async def _owned_endpoint(
@@ -68,6 +75,35 @@ async def _check_url(payload: EndpointCreate | EndpointPatch) -> None:
 def _authorize_target(user: UserResponse, url: str) -> None:
     if user.email.endswith(DEMO_EMAIL_SUFFIX) and url not in DEMO_TARGETS:
         raise HTTPException(403, "Demo accounts can only probe the sample URLs")
+
+
+@router.post("/infer-contract", response_model=InferContractResponse)
+async def infer_endpoint_contract(
+    payload: InferContractRequest, user: CurrentUser, request: Request
+):
+    _authorize_target(user, payload.url)
+    try:
+        result = await infer_contract(
+            payload.url,
+            payload.method,
+            payload.headers,
+            transport=request.app.state.probe_transport,
+            chaos_app=request.app,
+        )
+        _inferred_contract.validate_python(result["body_contract"])
+        return result
+    except ProbeTargetError as exc:
+        raise HTTPException(
+            422, "URL must resolve to an allowed public HTTP or HTTPS destination"
+        ) from exc
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise HTTPException(504, "Contract inference timed out") from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(502, "Could not fetch the response") from exc
+    except (ValueError, ArithmeticError, RecursionError) as exc:
+        raise HTTPException(
+            422, "Response cannot be represented as a PulseGuard JSON contract"
+        ) from exc
 
 
 @router.post("", status_code=201, response_model=EndpointResponse)

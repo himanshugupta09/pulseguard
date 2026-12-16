@@ -1,3 +1,4 @@
+import json
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -34,7 +35,7 @@ def iter_contract_issues(
     return _compare(expected_schema, actual_payload, strict, "", 0)
 
 
-def _json_type(value: Any) -> str:
+def json_type(value: Any) -> str:
     if isinstance(value, bool):
         return "boolean"
     if isinstance(value, int):
@@ -68,7 +69,7 @@ def _compare(
             yield DriftIssue("nullability_violation", path, expected, "null")
         return
 
-    actual = _json_type(value)
+    actual = json_type(value)
     if actual != expected and (expected, actual) != ("number", "integer"):
         yield DriftIssue("type_mismatch", path, expected, actual)
         return
@@ -92,3 +93,43 @@ def _compare(
             yield from _compare(
                 schema["items"], item, strict, f"{path}/{index}", depth + 1
             )
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
+    obj: dict = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("Duplicate JSON object key")
+        # These keys cannot be persisted as JSONB drift paths.
+        if "\x00" in key:
+            raise ValueError("JSON object key contains a null character")
+        key.encode("utf-8")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def decode_payload(body: bytearray) -> Any:
+    payload = json.loads(
+        body,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_constant,
+        parse_float=Decimal,
+        parse_int=Decimal,
+    )
+    _check_depth(payload, 0)
+    return payload
+
+
+def _check_depth(value: Any, depth: int) -> None:
+    if depth > MAX_CONTRACT_DEPTH:
+        raise ValueError("Response JSON exceeds the supported nesting depth")
+    if isinstance(value, dict):
+        value = value.values()
+    elif not isinstance(value, list):
+        return
+    for child in value:
+        _check_depth(child, depth + 1)
