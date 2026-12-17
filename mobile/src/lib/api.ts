@@ -283,6 +283,7 @@ type PublicStatus = {
   }[];
 };
 export const api = {
+  chaosConfig: (signal: AbortSignal) => request<{ checkout_url: string }>("/chaos/config", { signal }),
   chaos: (mode: ChaosMode) => request<{ mode: ChaosMode }>("/chaos/mode", { method: "POST", body: { mode } }),
   publicStatus: (slug: string, signal: AbortSignal) =>
     request<PublicStatus>("/public/status/" + encodeURIComponent(slug), { auth: false, signal }),

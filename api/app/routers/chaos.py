@@ -48,6 +48,15 @@ CHECKOUT_CONTRACT = {
 }
 
 
+class ChaosConfig(RequestModel):
+    checkout_url: str
+
+
+@router.get("/config")
+async def config(request: Request, _user: CurrentUser) -> ChaosConfig:
+    return ChaosConfig(checkout_url=request.app.state.chaos_checkout_url)
+
+
 class ModeRequest(RequestModel):
     mode: ChaosMode
 

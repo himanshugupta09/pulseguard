@@ -1,13 +1,15 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from sqlalchemy import select
 from test_api_routes import _account, _bearer, _endpoint
 
+from app.core.config import CHAOS_CHECKOUT_URL, LEGACY_CHAOS_CHECKOUT_URL
 from app.core.database import check_runs, endpoints, users
+from app.main import create_app
 from app.routers import chaos
-from app.services.url_guard import CHAOS_CHECKOUT_URL
 
 pytestmark = pytest.mark.asyncio
 
@@ -68,6 +70,66 @@ async def test_status_settings(milestone_client):
     assert (await client.get("public/status/checkout")).status_code == 404
 
 
+@pytest.mark.parametrize(
+    ("base_url", "port"),
+    [("https://pulseguard.example/", "8000"), ("https://pulseguard.hf.space", "7860")],
+)
+async def test_configured_chaos_checkout_runs_in_process(
+    database, monkeypatch, base_url, port
+):
+    monkeypatch.setenv("PUBLIC_BASE_URL", base_url)
+    monkeypatch.setenv("PORT", port)
+
+    async def reject_network(*args, **kwargs):
+        pytest.fail(
+            "Chaos checkout must never resolve DNS or use an outbound transport"
+        )
+
+    def reject_dns(*args, **kwargs):
+        pytest.fail("Chaos checkout must never resolve DNS")
+
+    monkeypatch.setattr("socket.getaddrinfo", reject_dns)
+    app = create_app(
+        database=database,
+        jwt_secret="j" * 32,
+        probe_transport=httpx.MockTransport(reject_network),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=f"http://container.example:{port}/api/v1",
+    ) as client:
+        expected = base_url.rstrip("/") + "/api/v1/chaos/checkout"
+        headers = _bearer(await client.post("auth/demo"))
+        config = await client.get("chaos/config", headers=headers)
+        assert config.json() == {"checkout_url": expected}
+        items = (await client.get("endpoints", headers=headers)).json()["items"]
+        (monitor,) = [item for item in items if item["url"] == expected]
+        inference = await client.post(
+            "endpoints/infer-contract", headers=headers, json={"url": expected}
+        )
+        assert inference.json()["expected_status"] == 200
+        await client.post("chaos/mode", headers=headers, json={"mode": "outage_502"})
+        run = await client.post(f"endpoints/{monitor['id']}/check", headers=headers)
+        assert run.json()["observed_status"] == 502
+
+        blocked = await client.post(
+            "endpoints/infer-contract",
+            headers=headers,
+            json={"url": "http://127.0.0.1:7860/api/v1/chaos/checkout"},
+        )
+        assert blocked.status_code == 403
+
+
+async def test_legacy_checkout_monitor_still_probes_in_process(milestone_client):
+    client = milestone_client
+    _, headers = await _account(client, "legacy@example.com")
+    endpoint = await _endpoint(
+        client, headers, url=LEGACY_CHAOS_CHECKOUT_URL, body_contract=chaos.CHECKOUT_CONTRACT
+    )
+    run = await client.post(f"endpoints/{endpoint['id']}/check", headers=headers)
+    assert run.json()["outcome"] == "passed"
+
+
 async def test_existing_demo_gets_chaos_monitor_once(milestone_client, database):
     client = milestone_client
     headers = _bearer(await client.post("auth/demo"))
@@ -88,6 +150,8 @@ async def test_existing_demo_gets_chaos_monitor_once(milestone_client, database)
     [
         "http://localhost/api/v1/chaos/checkout",
         "http://127.0.0.1/api/v1/chaos/checkout",
+        "http://127.0.0.1:8000/api/v1/chaos/checkout?mode=schema_drift",
+        "http://127.0.0.1:7860/api/v1/chaos/checkout",
         "http://pulseguard.localhost/api/v1/chaos/mode",
         "http://pulseguard.localhost/api/v1/chaos/checkout?mode=schema_drift",
         "http://pulseguard.localhost:80/api/v1/chaos/checkout",

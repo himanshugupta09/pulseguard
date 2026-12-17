@@ -5,7 +5,8 @@ from alembic import context
 from sqlalchemy import Connection, pool
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.core.database import async_database_url, metadata
+from app.core.config import async_database_url
+from app.core.database import metadata
 
 
 def database_url():
