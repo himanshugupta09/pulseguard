@@ -104,7 +104,7 @@ async def _endpoint(client, headers, **overrides):
 async def test_registration_login_and_me(client, database):
     user, headers = await _account(client, "  Owner@Example.COM  ")
     assert user["email"] == "owner@example.com"
-    assert set(user) == {"id", "email", "created_at"}
+    assert set(user) == {"id", "email", "created_at", "public_slug", "is_status_public"}
     assert (await client.get("auth/me", headers=headers)).json() == user
     assert (await client.get("auth/me")).status_code == 401
 

@@ -77,7 +77,14 @@ class RegisterRequest(Credentials):
     password: Annotated[str, Field(min_length=15, max_length=256)]
 
 
+class StatusSettings(RequestModel):
+    public_slug: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,127}$")]
+    is_status_public: bool
+
+
 class UserResponse(ResponseModel):
+    public_slug: str | None = None
+    is_status_public: bool = False
     id: UUID
     email: str
     created_at: Timestamp

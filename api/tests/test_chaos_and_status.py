@@ -52,6 +52,22 @@ async def test_chaos_http_200_drift_opens_and_recovers_incident(milestone_client
     assert incident.json()["resolution_reason"] == "recovered"
 
 
+async def test_status_settings(milestone_client):
+    client = milestone_client
+    _, headers = await _account(client, "publisher@example.com")
+    settings = {"public_slug": "checkout", "is_status_public": True}
+    assert (await client.patch("auth/me", json=settings)).status_code == 401
+    assert (
+        await client.patch("auth/me", headers=headers, json=settings)
+    ).status_code == 200
+    assert (await client.get("public/status/checkout")).status_code == 200
+    settings["is_status_public"] = False
+    assert (
+        await client.patch("auth/me", headers=headers, json=settings)
+    ).status_code == 200
+    assert (await client.get("public/status/checkout")).status_code == 404
+
+
 async def test_existing_demo_gets_chaos_monitor_once(milestone_client, database):
     client = milestone_client
     headers = _bearer(await client.post("auth/demo"))

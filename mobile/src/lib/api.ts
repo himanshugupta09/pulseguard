@@ -2,7 +2,13 @@ import { apiConfig } from "./api-config";
 import { clearRejectedToken, getToken } from "./storage";
 
 export type Credentials = { email: string; password: string };
-export type Account = { id: string; email: string; created_at: string };
+export type Account = {
+  public_slug: string | null;
+  is_status_public: boolean;
+  id: string;
+  email: string;
+  created_at: string;
+};
 export type AccessToken = { access_token: string; token_type: "bearer"; expires_in: number };
 
 export type Contract = { nullable?: boolean } & (
@@ -21,7 +27,8 @@ export type CreateEndpoint = {
   enabled?: boolean;
 };
 
-export type Endpoint = Required<CreateEndpoint> & {
+export type Endpoint = Omit<Required<CreateEndpoint>, "body_contract"> & {
+  body_contract: Record<string, unknown> | null;
   id: string;
   user_id: string;
   next_due_at: string | null;
@@ -32,8 +39,8 @@ export type Endpoint = Required<CreateEndpoint> & {
 export type DriftIssue = {
   code: string;
   path: string;
-  expected?: string | number | null;
-  actual?: string | number | null;
+  expected: string | number | null;
+  actual: string | number | null;
 };
 
 export type CheckRun = {
@@ -53,6 +60,13 @@ export type CheckRun = {
 
 export type IncidentStatus = "open" | "resolved";
 export type Incident = {
+  severity: "P1" | "P2" | "P3" | null;
+  triage_provider: "gemini" | "groq" | "deterministic" | null;
+  ai_summary: string | null;
+  client_impact: string | null;
+  repro_curl: string | null;
+  repro_pytest: string | null;
+  codex_repair_prompt: string | null;
   id: string;
   endpoint_id: string;
   status: IncidentStatus;
@@ -87,7 +101,10 @@ type RequestOptions = {
 };
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
     super(message);
     this.name = "ApiError";
   }
@@ -127,7 +144,10 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (signal?.aborted) abort();
   else signal?.addEventListener("abort", abort, { once: true });
   let timedOut = false;
-  const timeout = setTimeout(() => { timedOut = true; abort(); }, timeoutMs);
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    abort();
+  }, timeoutMs);
 
   let response: Response;
   let content: string;
@@ -149,8 +169,13 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   } catch (cause) {
     if (signal?.aborted || cause instanceof ApiError) throw cause;
     if (timedOut) throw new ApiError("The PulseGuard API took too long to respond.", 0);
-    const crossOrigin = typeof window !== "undefined" && window.location?.origin && new URL(root).origin !== window.location.origin;
-    const help = crossOrigin ? " Check that the API allows this browser origin in CORS_ORIGINS." : " Check the connection and API URL.";
+    const crossOrigin =
+      typeof window !== "undefined" &&
+      window.location?.origin &&
+      new URL(root).origin !== window.location.origin;
+    const help = crossOrigin
+      ? " Check that the API allows this browser origin in CORS_ORIGINS."
+      : " Check the connection and API URL.";
     throw new ApiError(`Could not reach the PulseGuard API.${help}`, 0);
   } finally {
     clearTimeout(timeout);
@@ -161,25 +186,39 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   try {
     payload = content ? JSON.parse(content) : undefined;
   } catch {
-    if (response.ok) throw new ApiError("The PulseGuard API returned an invalid JSON response.", response.status);
+    if (response.ok)
+      throw new ApiError("The PulseGuard API returned an invalid JSON response.", response.status);
   }
   if (!response.ok) {
     const retry = response.headers.get("Retry-After");
-    const delay = response.status === 429 && retry && /^\d+$/.test(retry) ? ` Try again in ${retry} seconds.` : "";
+    const delay =
+      response.status === 429 && retry && /^\d+$/.test(retry) ? ` Try again in ${retry} seconds.` : "";
     throw new ApiError(errorMessage(payload, response.status) + delay, response.status);
   }
-  if (payload === undefined && response.status !== 204) throw new ApiError("The PulseGuard API returned an empty response.", response.status);
+  if (payload === undefined && response.status !== 204)
+    throw new ApiError("The PulseGuard API returned an empty response.", response.status);
   return payload as T;
 }
 
 async function authenticate(path: string, body?: Credentials): Promise<AccessToken> {
   const response = await request<unknown>(path, { method: "POST", body, auth: body === undefined });
-  if (!isRecord(response) || typeof response.access_token !== "string" || !response.access_token ||
-    response.token_type !== "bearer" || typeof response.expires_in !== "number" ||
-    !Number.isInteger(response.expires_in) || response.expires_in <= 0 || response.expires_in > 86400) {
+  if (
+    !isRecord(response) ||
+    typeof response.access_token !== "string" ||
+    !response.access_token ||
+    response.token_type !== "bearer" ||
+    typeof response.expires_in !== "number" ||
+    !Number.isInteger(response.expires_in) ||
+    response.expires_in <= 0 ||
+    response.expires_in > 86400
+  ) {
     throw new ApiError("The PulseGuard API returned invalid sign-in information.", 200);
   }
-  return { access_token: response.access_token, expires_in: response.expires_in, token_type: response.token_type };
+  return {
+    access_token: response.access_token,
+    expires_in: response.expires_in,
+    token_type: response.token_type,
+  };
 }
 
 function withQuery(path: string, values: Record<string, string | number | null | undefined>) {
@@ -193,14 +232,82 @@ function withQuery(path: string, values: Record<string, string | number | null |
 const endpointPath = (id: string) => `/endpoints/${encodeURIComponent(id)}`;
 const incidentPath = (id: string) => `/incidents/${encodeURIComponent(id)}`;
 
+type IncidentDetails = Incident & { endpoint_url: string };
+type Probe = CheckRun & { incident_transition: "opened" | "resolved" | null };
+export type ChaosMode = "healthy" | "schema_drift" | "latency_spike" | "outage_502";
+export type ChannelType = "discord" | "slack" | "telegram" | "expo_push" | "webhook";
+export type Channel = {
+  id: string;
+  name: string;
+  channel_type: ChannelType;
+  is_active: boolean;
+  created_at: string;
+};
+type ChannelInput = Pick<Channel, "name" | "channel_type"> & {
+  target_url_or_token: string;
+  telegram_chat_id?: string | null;
+  is_active?: boolean;
+};
+type Delivery = {
+  id: string;
+  channel_id: string;
+  incident_id: string | null;
+  event_type: "test" | "incident_opened" | "incident_resolved";
+  status: "sent" | "failed";
+  http_status: number | null;
+  latency_ms: number;
+  error_message:
+    | "blocked_destination"
+    | "dns_failed"
+    | "invalid_expo_token"
+    | "invalid_telegram_token"
+    | "http_error"
+    | "provider_rejected"
+    | "timeout"
+    | "network_error"
+    | "invalid_provider_response"
+    | "delivery_error"
+    | null;
+  created_at: string;
+};
+type Health = "unknown" | "operational" | "degraded";
+type PublicStatus = {
+  slug: string;
+  overall_status: Health;
+  uptime_percentage: number | null;
+  endpoints: {
+    name: string;
+    status: Health;
+    uptime_percentage: number | null;
+    latency_bars: { checked_at: string; latency_ms: number; passed: boolean }[];
+  }[];
+};
 export const api = {
+  chaos: (mode: ChaosMode) => request<{ mode: ChaosMode }>("/chaos/mode", { method: "POST", body: { mode } }),
+  publicStatus: (slug: string, signal: AbortSignal) =>
+    request<PublicStatus>("/public/status/" + encodeURIComponent(slug), { auth: false, signal }),
+  channels: {
+    list: (cursor: string | null, signal?: AbortSignal) =>
+      request<Page<Channel>>(withQuery("/alerts/channels", { cursor }), { signal }),
+    create: (body: ChannelInput) => request<Channel>("/alerts/channels", { method: "POST", body }),
+    remove: (id: string) => request<void>("/alerts/channels/" + id, { method: "DELETE" }),
+    test: (id: string) => request<Delivery>("/alerts/channels/" + id + "/test", { method: "POST" }),
+  },
   auth: {
-    register: (body: Credentials) => request<Account>("/auth/register", { method: "POST", body, auth: false }),
+    settings: (body: { public_slug: string; is_status_public: boolean }) =>
+      request<Account>("/auth/me", { method: "PATCH", body }),
+    register: (body: Credentials) =>
+      request<Account>("/auth/register", { method: "POST", body, auth: false }),
     login: (body: Credentials) => authenticate("/auth/login", body),
     me: (signal?: AbortSignal) => request<Account>("/auth/me", { signal }),
     demo: () => authenticate("/auth/demo"),
   },
   endpoints: {
+    infer: (url: string) =>
+      request<{ expected_status: number; body_contract: Contract | null; latency_ms: number }>(
+        "/endpoints/infer-contract",
+        { method: "POST", body: { url } },
+      ),
     list: (query: PageQuery = {}, signal?: AbortSignal) =>
       request<Page<Endpoint>>(withQuery("/endpoints", query), { signal }),
     create: (body: CreateEndpoint) => request<Endpoint>("/endpoints", { method: "POST", body }),
@@ -208,28 +315,37 @@ export const api = {
     update: (id: string, body: Partial<CreateEndpoint>) =>
       request<Endpoint>(endpointPath(id), { method: "PATCH", body }),
     remove: (id: string) => request<void>(endpointPath(id), { method: "DELETE" }),
-    check: (id: string) => request<CheckRun>(`${endpointPath(id)}/check`, { method: "POST" }),
+    check: (id: string) => request<Probe>(`${endpointPath(id)}/check`, { method: "POST" }),
     checks: (id: string, query: PageQuery = {}, signal?: AbortSignal) =>
       request<Page<CheckRun>>(withQuery(`${endpointPath(id)}/checks`, query), { signal }),
   },
   checks: {
-    run: (endpointId: string) => request<CheckRun>("/checks/run", { method: "POST", body: { endpoint_id: endpointId } }),
+    run: (endpointId: string) =>
+      request<CheckRun>("/checks/run", { method: "POST", body: { endpoint_id: endpointId } }),
     list: (endpointId: string, query: PageQuery = {}, signal?: AbortSignal) =>
       request<Page<CheckRun>>(withQuery("/checks", { endpoint_id: endpointId, ...query }), { signal }),
-    get: (id: string, signal?: AbortSignal) => request<CheckRun>(`/checks/${encodeURIComponent(id)}`, { signal }),
+    get: (id: string, signal?: AbortSignal) =>
+      request<CheckRun>(`/checks/${encodeURIComponent(id)}`, { signal }),
   },
   incidents: {
+    diagnose: (id: string) =>
+      request<IncidentDetails>(incidentPath(id) + "/diagnose", { method: "POST", timeoutMs: 60000 }),
+    issue: (id: string) =>
+      request<{ title: string; body: string; url: string }>(incidentPath(id) + "/export/github-issue"),
+    deliveries: (id: string, cursor: string | null, signal: AbortSignal) =>
+      request<Page<Delivery>>(withQuery(incidentPath(id) + "/deliveries", { cursor }), { signal }),
     list: (query: IncidentQuery = {}, signal?: AbortSignal) =>
-      request<Page<Incident>>(withQuery("/incidents", query), { signal }),
-    get: (id: string, signal?: AbortSignal) => request<Incident>(incidentPath(id), { signal }),
+      request<Page<IncidentDetails>>(withQuery("/incidents", query), { signal }),
+    get: (id: string, signal?: AbortSignal) => request<IncidentDetails>(incidentPath(id), { signal }),
     resolve: (id: string) => request<Incident>(`${incidentPath(id)}/resolve`, { method: "POST" }),
   },
   cron: {
-    runDue: (secret: string) => request<CronRunSummary>("/cron/run-due", {
-      method: "POST",
-      auth: false,
-      timeoutMs: 120_000,
-      headers: { "X-Cron-Secret": secret },
-    }),
+    runDue: (secret: string) =>
+      request<CronRunSummary>("/cron/run-due", {
+        method: "POST",
+        auth: false,
+        timeoutMs: 120_000,
+        headers: { "X-Cron-Secret": secret },
+      }),
   },
 };

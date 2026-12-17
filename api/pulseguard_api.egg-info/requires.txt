@@ -1,0 +1,15 @@
+alembic<2,>=1.14
+argon2-cffi<26,>=23.1
+asyncpg<1,>=0.30
+fastapi<1,>=0.115
+httpx<0.29,>=0.28.1
+pydantic[email]<3,>=2.10
+PyJWT<3,>=2.10
+sqlalchemy[asyncio]<2.1,>=2.0
+uvicorn<1,>=0.34
+
+[test]
+aiosqlite<1,>=0.20
+pytest<10,>=8
+pytest-asyncio<2,>=1.0
+ruff<1,>=0.11

@@ -48,7 +48,7 @@ export default function Login() {
         <View style={[styles.layout, wide && styles.split]}>
           <View style={styles.intro}>
             <Brand />
-            <Text style={[styles.introTitle, wide && styles.introTitleWide]}>API uptime and contract monitoring</Text>
+            <Text style={[styles.introTitle, wide && styles.introTitleWide]}>Catch silent HTTP 200 API contract breaks before your users do</Text>
             {wide && (
               <View accessible={false} pointerEvents="none" style={styles.pulseGraphic}>
                 <View style={styles.pulseOuter}><View style={styles.pulseInner} /></View>
@@ -57,6 +57,8 @@ export default function Login() {
             )}
           </View>
           <View style={styles.panel}>
+            <Button label="Launch Live Demo (1 Click)" icon="zap" variant="primary" wide onPress={() => void signIn(true)}
+              pending={working === "demo"} disabled={working === "account"} />
             <Text accessibilityRole="header" style={textStyles.heading}>{register ? "Create your account" : "Sign in"}</Text>
             <Field label="Email address" placeholder="you@example.com" autoComplete="email" keyboardType="email-address"
               autoCapitalize="none" autoCorrect={false} value={email} onChangeText={setEmail} editable={!working} />
@@ -71,11 +73,7 @@ export default function Login() {
               <Button label={register ? "Back to sign in" : "Create an account"} variant="quiet" disabled={!!working}
                 onPress={() => { setRegister(!register); setError(undefined); }} />
             </View>
-            <View style={styles.demo}>
-              <Button label="Try Live Demo" icon="zap" variant="primary" wide onPress={() => void signIn(true)}
-                pending={working === "demo"} disabled={working === "account"} />
-              <Text style={[textStyles.small, styles.demoCaption]}>Explore with two sample monitors. No sign-up needed.</Text>
-            </View>
+
           </View>
         </View>
       </ScrollView>
@@ -96,7 +94,7 @@ const styles = StyleSheet.create({
   demo: { gap: 8, paddingTop: 15, borderTopWidth: 1, borderTopColor: colors.border },
   demoCaption: { textAlign: "center" },
   pulseGraphic: { height: 142, maxWidth: 340, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.brandTint, overflow: "hidden" },
-  pulseOuter: { width: 208, height: 208, borderRadius: 104, borderWidth: 1, borderColor: "#584030", alignItems: "center", justifyContent: "center" },
-  pulseInner: { width: 148, height: 148, borderRadius: 74, borderWidth: 1, borderColor: "#745238" },
+  pulseOuter: { width: 208, height: 208, borderRadius: 104, borderWidth: 1, borderColor: "#184458", alignItems: "center", justifyContent: "center" },
+  pulseInner: { width: 148, height: 148, borderRadius: 74, borderWidth: 1, borderColor: "#21637c" },
   pulseIcon: { position: "absolute" },
 });

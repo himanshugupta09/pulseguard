@@ -131,9 +131,13 @@ async def get_current_user(
         user = (
             (
                 await connection.execute(
-                    select(users.c.id, users.c.email, users.c.created_at).where(
-                        users.c.id == user_id
-                    )
+                    select(
+                        users.c.id,
+                        users.c.email,
+                        users.c.created_at,
+                        users.c.public_slug,
+                        users.c.is_status_public,
+                    ).where(users.c.id == user_id)
                 )
             )
             .mappings()

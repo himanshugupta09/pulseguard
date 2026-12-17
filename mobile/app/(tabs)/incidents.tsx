@@ -8,16 +8,16 @@ import { api, type IncidentStatus } from "@/lib/api";
 import { allPages, formatDateTime, inBatches, messageFrom } from "@/lib/monitoring";
 import { useFocusData } from "@/lib/use-focus-data";
 
-const filters = [{ key: "open", label: "Open" }, { key: "resolved", label: "Resolved" }] as const;
+const filters = [{ key: "open", label: "Open" }, { key: "resolved", label: "Resolved" }, { key:"all", label:"All" }] as const;
 
 export default function Incidents() {
-  const [status, setStatus] = useState<IncidentStatus>("open");
+  const [status, setStatus] = useState<IncidentStatus | "all">("open");
   const [resolving, setResolving] = useState<string>();
   const [actionError, setActionError] = useState<string>();
 
   const load = useCallback(async (signal: AbortSignal) => {
     const [incidents, endpoints] = await Promise.all([
-      allPages((cursor) => api.incidents.list({ status, cursor, limit: 100 }, signal)),
+      allPages((cursor) => api.incidents.list({ status:status==="all"?undefined:status, cursor, limit: 100 }, signal)),
       allPages((cursor) => api.endpoints.list({ cursor, limit: 100 }, signal)),
     ]);
     const runs = await inBatches(incidents, (incident) => api.checks.get(incident.last_failed_check_run_id, signal));
@@ -61,8 +61,8 @@ export default function Incidents() {
       {actionError && <Notice message={actionError} error />}
       {!data && loading && <Loading label="Loading incidents…" />}
       {data?.incidents.length === 0 && <EmptyState icon={status === "open" ? "check-circle" : "archive"}
-        title={status === "open" ? "No open incidents" : "No resolved incidents"}
-        description={status === "open" ? "Failing checks will appear here." : "Closed incidents will appear here."} />}
+        title={status === "open" ? "No open incidents" : status==="all"?"No incidents":"No resolved incidents"}
+        description={status === "open" ? "Failing checks will appear here." : status==="all"?"Incidents will appear after a failed check.":"Closed incidents will appear here."} />}
       {data?.incidents.map((incident) => {
         const endpoint = data.endpoints.get(incident.endpoint_id);
         const run = data.runs.get(incident.last_failed_check_run_id);
@@ -72,6 +72,9 @@ export default function Incidents() {
               <Text accessibilityRole="header" style={[textStyles.heading, styles.monitorName]}>{endpoint?.name ?? "Archived monitor"}</Text>
               <Badge label={incident.status === "open" ? "Open" : "Resolved"} tone={incident.status === "open" ? "warning" : "success"} />
             </View>
+            <View style={card.row}>{incident.severity && <Badge label={incident.severity} tone={incident.severity==="P1"?"danger":"warning"}/>}
+              {incident.triage_provider && <Badge label={incident.triage_provider[0].toUpperCase()+incident.triage_provider.slice(1)}/>}
+              <Button label="Incident Commander" icon="arrow-up-right" onPress={()=>router.push({pathname:"/incident/[id]",params:{id:incident.id}})}/></View>
             {endpoint && <Text selectable numberOfLines={2} style={textStyles.code}>{endpoint.url}</Text>}
             <View style={styles.meta}>
               <Text style={textStyles.small}>Opened {formatDateTime(incident.opened_at)}</Text>

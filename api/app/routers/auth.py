@@ -19,7 +19,13 @@ from ..core.security import (
     invalid_credentials,
     verify_password,
 )
-from ..schemas import Credentials, RegisterRequest, TokenResponse, UserResponse
+from ..schemas import (
+    Credentials,
+    RegisterRequest,
+    StatusSettings,
+    TokenResponse,
+    UserResponse,
+)
 from ..services.url_guard import CHAOS_CHECKOUT_URL
 from .chaos import CHECKOUT_CONTRACT
 
@@ -127,6 +133,23 @@ async def login(
 @router.get("/me")
 async def me(user: CurrentUser) -> UserResponse:
     return user
+
+
+@router.patch("/me", response_model=UserResponse)
+async def update_settings(
+    payload: StatusSettings, user: CurrentUser, database: Database
+):
+    try:
+        async with database.begin() as connection:
+            result = await connection.execute(
+                users.update()
+                .where(users.c.id == user.id)
+                .values(**payload.model_dump())
+                .returning(users)
+            )
+            return result.mappings().one()
+    except IntegrityError as exc:
+        raise HTTPException(409, "Status slug already in use") from exc
 
 
 @router.post("/demo")
