@@ -21,7 +21,10 @@ export function DriftDetails({ run }: { run: CheckRun }) {
           <Text style={textStyles.label}>{issueLabels[issue.code] ?? issue.code}</Text>
           <Text selectable style={textStyles.code}>{issue.path || "(response root)"}</Text>
           {(issue.expected != null || issue.actual != null) && (
-            <Text style={textStyles.small}>Expected {issue.expected ?? "—"} · Received {issue.actual ?? "—"}</Text>
+            <View style={{flexDirection:"row",flexWrap:"wrap",gap:8}}>
+              <Text style={[textStyles.code,{color:colors.danger,backgroundColor:colors.dangerTint}]}> Expected {issue.expected ?? "—"} </Text>
+              <Text style={[textStyles.code,{color:colors.warning,backgroundColor:colors.warningTint}]}> Actual {issue.actual ?? "—"} </Text>
+            </View>
           )}
         </View>
       ))}

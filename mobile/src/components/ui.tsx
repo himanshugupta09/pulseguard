@@ -124,7 +124,7 @@ export function Badge({ label, tone = "neutral" }: { label: string; tone?: Tone 
   const { ink, fill } = toneColors[tone];
   return (
     <View style={[styles.badge, { backgroundColor: fill }]}>
-      <View style={[styles.statusDot, { backgroundColor: ink }]} />
+      <View style={[styles.statusDot, { backgroundColor: ink, shadowColor: ink, shadowOffset: {width:0,height:0}, shadowOpacity: 0.65, shadowRadius: 3 }]} />
       <Text style={[styles.badgeText, { color: ink }]}>{label}</Text>
     </View>
   );

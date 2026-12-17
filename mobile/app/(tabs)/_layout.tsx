@@ -41,6 +41,7 @@ export default function TabLayout() {
         title: "Incidents",
         tabBarIcon: ({ focused, size }) => <Feather name="alert-circle" color={focused ? colors.brand : colors.muted} size={size} />,
       }} />
+      <Tabs.Screen name="alerts" options={{title:"Settings",tabBarIcon:({focused,size})=><Feather name="sliders" color={focused ? colors.brand : colors.muted} size={size}/>}} />
     </Tabs>
   );
 }

@@ -34,10 +34,12 @@ export default function RootLayout() {
             <Stack.Protected guard={!!token} redirectTo="login">
               <Stack.Screen name="(tabs)" />
               <Stack.Screen name="endpoint/[id]" />
+              <Stack.Screen name="incident/[id]" />
             </Stack.Protected>
             <Stack.Protected guard={!token} redirectTo="(tabs)">
               <Stack.Screen name="login" />
             </Stack.Protected>
+            <Stack.Screen name="status/[slug]" />
           </Stack>
         </>
       )}

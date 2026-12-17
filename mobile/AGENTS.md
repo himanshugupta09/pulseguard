@@ -1,4 +1,4 @@
-This is an Expo/React Native mobile application. Prioritize mobile-first patterns, performance, and cross-platform compatibility.
+This is an Expo/React Native mobile application. Prioritize web-first patterns, performance, and cross-platform compatibility.
 
 ## Expo has changed — do not trust your training data
 
@@ -7,6 +7,14 @@ Expo ships breaking changes every SDK release. APIs you remember are likely rena
 1. Read the major version of the `expo` package in `package.json`.
 2. Fetch the matching versioned docs: `https://docs.expo.dev/versions/v<major>.0.0/`
 3. For anything else, fetch https://docs.expo.dev/llms.txt — an index of all Expo docs with corrections to common LLM misconceptions. Follow its links to the specific page you need; never answer from memory.
+
+## Mission Control layout
+
+Use the shared theme and UI components in src/components. Center content at 1180px, use desktop top navigation and narrow-screen bottom tabs. Use monospace for telemetry, URLs, JSON paths and code. Keep public status outside authentication guards.
+
+Use #0B0F19 for the canvas, #111827 for surfaces and #1F2937 for borders. Healthy, degraded, critical and accent colors are #10B981, #F59E0B, #EF4444 and #38BDF8. Pair status colors with labels. Use cross-platform modules with web implementations.
+
+Verify every change from mobile/ with both `npx tsc --noEmit` and `npx expo export --platform web`.
 
 ## Commands
 
@@ -25,7 +33,7 @@ Run lint and typecheck before declaring any task done.
 
 ## Navigation & Routing
 
-- Use **Expo Router** for all navigation. Routes live in `src/app/` — every file there is a screen, `_layout.tsx` files define navigators. Keep non-route code (components, hooks, utils) outside `src/app/`.
+- Use **Expo Router** for all navigation. Routes live in `app/` — every file there is a screen, `_layout.tsx` files define navigators. Keep non-route code (components, hooks, utils) outside `app/`.
 - Import `Link`, `router`, and `useLocalSearchParams` from `expo-router`.
 - Docs: https://docs.expo.dev/router/introduction.md
 

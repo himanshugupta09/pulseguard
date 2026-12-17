@@ -9,7 +9,7 @@ from ..schemas import RequestModel
 
 router = APIRouter(prefix="/chaos", tags=["chaos"])
 type ChaosMode = Literal["healthy", "schema_drift", "latency_spike", "outage_502"]
-_LATENCY_SECONDS = 2.0
+_LATENCY_SECONDS = 2.5
 
 CHECKOUT_CONTRACT = {
     "type": "object",

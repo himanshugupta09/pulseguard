@@ -51,6 +51,21 @@ export default function AddMonitor() {
   const [error, setError] = useState<string>();
   const [contractError, setContractError] = useState<string>();
 
+  const [baseline, setBaseline] = useState<number>();
+  async function infer() {
+    setPending(true);
+    setError(undefined);
+    setBaseline(undefined);
+    try {
+      const result = await api.endpoints.infer(form.url.trim());
+      setForm(previous => ({ ...previous, expectedStatus: String(result.expected_status),
+        contract: result.body_contract ? JSON.stringify(result.body_contract, null, 2) : "" }));
+      setContractError(undefined);
+      setBaseline(result.latency_ms);
+    } catch (cause) { setError(messageFrom(cause)); }
+    finally { setPending(false); }
+  }
+
   function update<K extends keyof typeof form>(field: K, value: (typeof form)[K]) {
     setForm((previous) => ({ ...previous, [field]: value }));
   }
@@ -100,18 +115,22 @@ export default function AddMonitor() {
       <PageHeader title="Add Monitor" description="Choose a public endpoint and define the response you expect." />
       <View style={card.panel}>
         <View style={card.between}>
-          <Text accessibilityRole="header" style={textStyles.heading}>Monitor settings</Text>
-          <Button label="Load Sample Preset" icon="zap" disabled={pending} onPress={() => {
+          <Text accessibilityRole="header" style={textStyles.heading}>Auto-Infer Contract</Text>
+          <Button label="GitHub preset" icon="zap" disabled={pending} onPress={() => {
+            setBaseline(undefined);
             setForm({ ...sampleMonitor, strict: false });
             setError(undefined);
             setContractError(undefined);
           }} />
         </View>
+        <Button label="Website preset" disabled={pending} onPress={() => { setBaseline(undefined); setContractError(undefined); setForm({ ...initialForm, url: "https://example.com/", name: "Example website" }); }} />
         <Field label="Monitor name" value={form.name} placeholder="Production health check" maxLength={200}
           editable={!pending} onChangeText={(value) => update("name", value)} />
         <Field label="Target URL" value={form.url} placeholder="https://api.example.com/health" maxLength={2048}
           editable={!pending} autoCapitalize="none" autoCorrect={false} keyboardType="url"
-          onChangeText={(value) => update("url", value)} />
+          onChangeText={(value) => { update("url", value); setBaseline(undefined); }} />
+        <Button label="Infer Contract" icon="zap" variant="primary" disabled={pending || !form.url.trim()} onPress={() => void infer()} />
+        {baseline !== undefined && <Text style={textStyles.code}>Observed baseline · {baseline} ms</Text>}
         <View style={styles.twoColumns}>
           <View style={styles.column}><Field label="HTTP method" value="GET" editable={false} help="The API uses GET for probes." /></View>
           <View style={styles.column}><Field label="Expected status code" value={form.expectedStatus} placeholder="200"
@@ -125,13 +144,13 @@ export default function AddMonitor() {
           help="Use a type descriptor. Leave blank to check only the HTTP status."
           onChangeText={(value) => {
             update("contract", value);
-            setContractError(undefined);
+            try { parseContract(value); setContractError(undefined); } catch (cause) { setContractError(messageFrom(cause)); }
           }} />
         {contractError && <Notice message={contractError} error />}
         <View style={styles.switchRow}>
           <View style={styles.switchCopy}>
             <Text style={textStyles.label}>Strict mode</Text>
-            <Text style={textStyles.small}>Flag undeclared fields in JSON responses.</Text>
+            <Text style={textStyles.small}>{form.strict ? "Alert on unexpected extra fields" : "Allow additive fields"}</Text>
           </View>
           <Switch accessibilityLabel="Strict mode" value={form.strict} disabled={pending}
             trackColor={{ false: colors.border, true: colors.brand }} thumbColor={colors.text}
@@ -139,7 +158,7 @@ export default function AddMonitor() {
         </View>
         {error && <Notice message={error} error />}
         <Button label={pending ? "Saving monitor…" : "Create Monitor"} variant="primary" icon="plus"
-          onPress={() => void submit()} pending={pending} />
+          onPress={() => void submit()} disabled={!!contractError} pending={pending} />
       </View>
     </Page>
   );

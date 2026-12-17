@@ -1,10 +1,11 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { useCallback, useState } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { DriftDetails } from "@/components/drift-details";
 import { Badge, Button, card, EmptyState, Loading, Notice, Page, PageHeader } from "@/components/ui";
 import { colors, textStyles } from "@/components/theme";
 import { api, type CheckRun } from "@/lib/api";
+import { LatencyChart } from "@/components/telemetry";
 import { checkStatus, formatDateTime, messageFrom, monitorStatus } from "@/lib/monitoring";
 import { useFocusData } from "@/lib/use-focus-data";
 
@@ -17,6 +18,7 @@ export default function EndpointRoute() {
 }
 
 function EndpointDetails({ id }: { id: string }) {
+  const desktop = useWindowDimensions().width >= 760;
   const load = useCallback(async (signal: AbortSignal) => {
     const [endpoint, history] = await Promise.all([
       api.endpoints.get(id, signal),
@@ -91,7 +93,7 @@ function EndpointDetails({ id }: { id: string }) {
       {!data && loading && <Loading label="Loading monitor…" />}
       {data && <>
         <PageHeader title={data.endpoint.name}
-          action={<Button label={working === "check" ? "Checking…" : "Run Check"} icon="play" variant="primary"
+          action={<Button label={working === "check" ? "Checking…" : "Run Probe"} icon="play" variant="primary"
             disabled={!data.endpoint.enabled || working === "delete"} pending={working === "check"} onPress={() => void runCheck()} />} />
         <View style={card.panel}>
           <View style={card.between}>
@@ -106,12 +108,20 @@ function EndpointDetails({ id }: { id: string }) {
         </View>
         <View style={card.between}>
           <Text accessibilityRole="header" style={textStyles.heading}>Check history</Text>
+
           <Button label="Refresh" icon="refresh-cw" variant="quiet" pending={loading} onPress={refresh} />
         </View>
+        {!!runs.length && <View style={card.panel}>
+          <Text style={textStyles.label}>Response latency · latest {Math.min(runs.length,20)} checks</Text>
+          <LatencyChart samples={runs.slice(0,20).map(r=>r.duration_ms).reverse()} />
+        </View>}
         {runs.length === 0 && <EmptyState icon="clock" title="No checks yet" description="Run a check to see its latency and contract results." />}
         <View style={styles.timeline}>
-          {runs.map((run, index) => <TimelineItem key={run.id} run={run} latest={index === 0} />)}
+          {desktop && runs.length > 0 ? <View style={card.panel}><HistoryRow cells={["Finished","Trigger","HTTP","Latency","Outcome"]}/>{runs.map(run=><HistoryRow key={run.id} cells={[formatDateTime(run.finished_at),run.trigger,String(run.observed_status ?? "—"),run.duration_ms+" ms",run.outcome.replaceAll("_"," ")]} />)}</View> : runs.map((run, index) => <TimelineItem key={run.id} run={run} latest={index === 0} />)}
           {next && <Button label="Load Older Checks" icon="chevron-down" pending={paging} onPress={() => void loadOlder()} />}
+        </View>
+        <View style={card.panel}><Text style={textStyles.heading}>Expected contract</Text>
+          <Text selectable style={textStyles.code}>{data.endpoint.body_contract ? JSON.stringify(data.endpoint.body_contract,null,2) : "Status-only check"}</Text>
         </View>
         <View style={styles.manage}>
           {confirming ? (
@@ -129,6 +139,10 @@ function EndpointDetails({ id }: { id: string }) {
       </>}
     </Page>
   );
+}
+
+function HistoryRow({cells}:{cells:string[]}) {
+  return <View style={{flexDirection:"row",gap:12,paddingVertical:8,borderBottomWidth:1,borderColor:colors.border}}>{cells.map((cell,i)=><Text key={i} style={[textStyles.code,{flex:i===0?2:1}]}>{cell}</Text>)}</View>;
 }
 
 function Metric({ label, value }: { label: string; value: string }) {
@@ -161,10 +175,10 @@ function TimelineItem({ run, latest }: { run: CheckRun; latest: boolean }) {
 }
 
 const styles = StyleSheet.create({
-  url: { flexShrink: 1 },
+  url: { flexShrink: 1, minWidth: 0, maxWidth: "100%" },
   metrics: { flexDirection: "row", flexWrap: "wrap", gap: 10 },
   metric: { backgroundColor: colors.input, padding: 12, borderRadius: 9, flexBasis: 145, flexGrow: 1, gap: 4 },
-  metricValue: { color: colors.text, fontSize: 19, fontWeight: "700", fontVariant: ["tabular-nums"] },
+  metricValue: { fontFamily: "monospace", color: colors.text, fontSize: 19, fontWeight: "700", fontVariant: ["tabular-nums"] },
   timeline: { gap: 12 },
   timelineItem: { flexDirection: "row", gap: 12, alignItems: "flex-start" },
   timelineCard: { flex: 1, gap: 10 },
