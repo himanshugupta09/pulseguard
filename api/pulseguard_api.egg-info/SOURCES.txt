@@ -1,6 +1,7 @@
 pyproject.toml
 app/main.py
 app/schemas.py
+app/core/config.py
 app/core/database.py
 app/core/http.py
 app/core/pagination.py
@@ -27,6 +28,8 @@ tests/test_ai_triage.py
 tests/test_alerts.py
 tests/test_api_routes.py
 tests/test_chaos_and_status.py
+tests/test_config.py
 tests/test_contract_diff.py
+tests/test_health.py
 tests/test_infer_contract.py
 tests/test_probe_runner.py

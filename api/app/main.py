@@ -122,6 +122,20 @@ def create_app(
             },
         )
 
+    @application.get("/")
+    async def service_info() -> dict[str, str]:
+        return {
+            "service": "PulseGuard API",
+            "status": "ok",
+            "health": "/health",
+            "docs": "/docs",
+        }
+
+    @application.get("/health")
+    @application.get("/api/v1/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
     for router in (
         auth.router,
         endpoints.router,

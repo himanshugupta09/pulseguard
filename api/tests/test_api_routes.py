@@ -402,11 +402,18 @@ async def test_cron_requires_secret_and_reports_batch_transitions(
     await _endpoint(client, owner, name="Healthy")
     await _endpoint(client, owner, name="Paused", enabled=False)
     future = await _endpoint(client, owner, name="Future")
+    now = datetime.now(UTC)
     async with database.begin() as connection:
+        # The queued 502 belongs to this monitor even when creation times tie.
+        await connection.execute(
+            endpoints.update()
+            .where(endpoints.c.id == UUID(down["id"]))
+            .values(next_due_at=now - timedelta(minutes=1))
+        )
         await connection.execute(
             endpoints.update()
             .where(endpoints.c.id == UUID(future["id"]))
-            .values(next_due_at=datetime.now(UTC) + timedelta(hours=1))
+            .values(next_due_at=now + timedelta(hours=1))
         )
     replies.extend(
         [httpx.Response(502, json={"ok": True}), httpx.Response(200, json={"ok": True})]
