@@ -10,9 +10,10 @@ import { allPages, formatDateTime, inBatches, messageFrom, monitorStatus } from 
 import { useFocusData } from "@/lib/use-focus-data";
 
 async function loadDashboard(signal: AbortSignal) {
-  const [endpoints, incidents] = await Promise.all([
+  const [endpoints, incidents, chaos] = await Promise.all([
     allPages((cursor) => api.endpoints.list({ cursor, limit: 100 }, signal)),
     allPages((cursor) => api.incidents.list({ cursor, limit: 100, status: "open" }, signal)),
+    api.chaosConfig(signal),
   ]);
   const latest = await inBatches(endpoints, async ({ id }) => {
     const { items } = await api.endpoints.checks(id, { limit: 24 }, signal);
@@ -20,6 +21,7 @@ async function loadDashboard(signal: AbortSignal) {
   });
   return {
     endpoints,
+    checkoutUrl: chaos.checkout_url,
     openIncidents: incidents.length,
     latest: Object.fromEntries(latest.map(({ id, items }) => [id, items] as const)),
   };
@@ -50,7 +52,7 @@ export default function Dashboard() {
   }
 
   const all = Object.values(data?.latest ?? {}).flat();
-  const lab = data?.endpoints.find((e) => e.url === "http://pulseguard.localhost/api/v1/chaos/checkout");
+  const lab = data?.endpoints.find((endpoint) => endpoint.url === data.checkoutUrl);
   const [busy, setBusy] = useState<ChaosMode>();
   const [report, setReport] = useState("");
   async function simulate(mode: ChaosMode) {
@@ -61,7 +63,7 @@ export default function Dashboard() {
     try {
       let checkout = lab;
       if (!checkout) {
-        const url = "http://pulseguard.localhost/api/v1/chaos/checkout";
+        const url = data.checkoutUrl;
         await api.chaos("healthy");
         const { expected_status, body_contract } = await api.endpoints.infer(url);
         checkout = await api.endpoints.create({

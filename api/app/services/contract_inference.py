@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 from starlette.types import ASGIApp
 
+from ..core.config import CHAOS_CHECKOUT_URL
 from .contract_diff import decode_payload, json_type
 from .url_guard import open_guarded_response, read_bounded_body
 
@@ -47,6 +48,7 @@ async def infer_contract(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     chaos_app: ASGIApp | None = None,
+    checkout_url: str = CHAOS_CHECKOUT_URL,
 ) -> dict:
     timeout = 10
     start = perf_counter_ns()
@@ -58,6 +60,7 @@ async def infer_contract(
             transport=transport,
             headers=headers,
             chaos_app=chaos_app,
+            checkout_url=checkout_url,
         ) as response:
             status = response.status_code
             body = (

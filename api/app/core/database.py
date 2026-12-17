@@ -22,7 +22,6 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 metadata = MetaData()
@@ -297,13 +296,6 @@ Index(
     alert_deliveries.c.created_at.desc(),
     alert_deliveries.c.id.desc(),
 )
-
-
-def async_database_url(value: str) -> URL:
-    url = make_url(value)
-    if url.drivername in {"postgres", "postgresql"}:
-        return url.set(drivername="postgresql+asyncpg")
-    return url
 
 
 def utc_timestamp(value: datetime) -> datetime:

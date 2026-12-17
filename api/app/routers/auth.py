@@ -26,11 +26,10 @@ from ..schemas import (
     TokenResponse,
     UserResponse,
 )
-from ..services.url_guard import CHAOS_CHECKOUT_URL
+from ..services.url_guard import is_chaos_checkout
 from .chaos import CHECKOUT_CONTRACT
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-_CHAOS_SAMPLE = ("Chaos Lab checkout", CHAOS_CHECKOUT_URL, CHECKOUT_CONTRACT)
 _DEMO_SAMPLES = (
     ("Example website", "https://example.com/", None),
     (
@@ -42,9 +41,12 @@ _DEMO_SAMPLES = (
             "required": ["current_user_url"],
         },
     ),
-    _CHAOS_SAMPLE,
 )
-DEMO_TARGETS = frozenset(url for _, url, _ in _DEMO_SAMPLES)
+_DEMO_TARGETS = frozenset(url for _, url, _ in _DEMO_SAMPLES)
+
+
+def is_demo_target(url: str, checkout_url: str) -> bool:
+    return url in _DEMO_TARGETS or is_chaos_checkout(url, checkout_url)
 
 
 def _demo_endpoint(user_id, now, sample):
@@ -62,7 +64,8 @@ def _demo_endpoint(user_id, now, sample):
     }
 
 
-async def _seed_chaos_for_existing_demo(database, user_id):
+async def _seed_chaos_for_existing_demo(database, user_id, sample):
+    _, checkout_url, _ = sample
     async with database.begin() as connection:
         await connection.execute(
             select(users.c.id).where(users.c.id == user_id).with_for_update()
@@ -70,14 +73,16 @@ async def _seed_chaos_for_existing_demo(database, user_id):
         existing = await connection.scalar(
             select(endpoints.c.id)
             .where(
-                endpoints.c.user_id == user_id, endpoints.c.url == CHAOS_CHECKOUT_URL
+                endpoints.c.user_id == user_id,
+                endpoints.c.url == checkout_url,
+                endpoints.c.archived_at.is_(None),
             )
             .limit(1)
         )
         if existing is None:
             await connection.execute(
                 endpoints.insert().values(
-                    **_demo_endpoint(user_id, datetime.now(UTC), _CHAOS_SAMPLE)
+                    **_demo_endpoint(user_id, datetime.now(UTC), sample)
                 )
             )
 
@@ -161,10 +166,15 @@ async def demo(
 ) -> TokenResponse:
     secret = get_jwt_secret(request)
     response.headers["Cache-Control"] = "no-store"
+    chaos_sample = (
+        "Chaos Lab checkout",
+        request.app.state.chaos_checkout_url,
+        CHECKOUT_CONTRACT,
+    )
     if credentials is not None:
         user = await get_current_user(request, credentials, database)
         if user.email.endswith(DEMO_EMAIL_SUFFIX):
-            await _seed_chaos_for_existing_demo(database, user.id)
+            await _seed_chaos_for_existing_demo(database, user.id, chaos_sample)
             return create_access_token(user.id, secret)
 
     request.app.state.auth_rate_limits.check(request, "demo", 5)
@@ -181,6 +191,9 @@ async def demo(
         )
         await connection.execute(
             endpoints.insert(),
-            [_demo_endpoint(user_id, now, sample) for sample in _DEMO_SAMPLES],
+            [
+                _demo_endpoint(user_id, now, sample)
+                for sample in (*_DEMO_SAMPLES, chaos_sample)
+            ],
         )
     return create_access_token(user_id, secret)

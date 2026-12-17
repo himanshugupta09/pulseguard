@@ -28,7 +28,7 @@ from ..schemas import (
 from ..services.contract_inference import infer_contract
 from ..services.probe_runner import ProbeUnavailable
 from ..services.url_guard import ProbeTargetError
-from .auth import DEMO_TARGETS
+from .auth import is_demo_target
 
 router = APIRouter(prefix="/endpoints", tags=["endpoints"])
 checks_router = APIRouter(prefix="/checks", tags=["checks"])
@@ -64,17 +64,19 @@ def _require_idle(endpoint: RowMapping, now: datetime) -> None:
         raise HTTPException(409, "Endpoint has an active probe")
 
 
-async def _check_url(payload: EndpointCreate | EndpointPatch) -> None:
+async def _check_url(
+    payload: EndpointCreate | EndpointPatch, checkout_url: str
+) -> None:
     try:
-        await payload.validate_url()
+        await payload.validate_url(checkout_url)
     except (ProbeTargetError, TimeoutError) as exc:
         raise HTTPException(
             422, "URL must resolve to an allowed public HTTP or HTTPS destination"
         ) from exc
 
 
-def _authorize_target(user: UserResponse, url: str) -> None:
-    if user.email.endswith(DEMO_EMAIL_SUFFIX) and url not in DEMO_TARGETS:
+def _authorize_target(user: UserResponse, url: str, checkout_url: str) -> None:
+    if user.email.endswith(DEMO_EMAIL_SUFFIX) and not is_demo_target(url, checkout_url):
         raise HTTPException(403, "Demo accounts can only probe the sample URLs")
 
 
@@ -82,7 +84,8 @@ def _authorize_target(user: UserResponse, url: str) -> None:
 async def infer_endpoint_contract(
     payload: InferContractRequest, user: CurrentUser, request: Request
 ):
-    _authorize_target(user, payload.url)
+    checkout_url = request.app.state.chaos_checkout_url
+    _authorize_target(user, payload.url, checkout_url)
     try:
         result = await infer_contract(
             payload.url,
@@ -90,6 +93,7 @@ async def infer_endpoint_contract(
             payload.headers,
             transport=request.app.state.probe_transport,
             chaos_app=request.app,
+            checkout_url=checkout_url,
         )
         _inferred_contract.validate_python(result["body_contract"])
         return result
@@ -109,10 +113,11 @@ async def infer_endpoint_contract(
 
 @router.post("", status_code=201, response_model=EndpointResponse)
 async def create_endpoint(
-    payload: EndpointCreate, user: CurrentUser, database: Database
+    payload: EndpointCreate, user: CurrentUser, database: Database, request: Request
 ):
-    _authorize_target(user, payload.url)
-    await _check_url(payload)
+    checkout_url = request.app.state.chaos_checkout_url
+    _authorize_target(user, payload.url, checkout_url)
+    await _check_url(payload, checkout_url)
     now = datetime.now(UTC)
     async with database.begin() as connection:
         result = await connection.execute(
@@ -153,13 +158,18 @@ async def get_endpoint(endpoint_id: UUID, user: CurrentUser, database: Database)
 
 @router.patch("/{endpoint_id}", response_model=EndpointResponse)
 async def update_endpoint(
-    endpoint_id: UUID, payload: EndpointPatch, user: CurrentUser, database: Database
+    endpoint_id: UUID,
+    payload: EndpointPatch,
+    user: CurrentUser,
+    database: Database,
+    request: Request,
 ):
     if payload.url is not None:
         async with database.connect() as connection:
             await _owned_endpoint(connection, endpoint_id, user.id)
-        _authorize_target(user, payload.url)
-        await _check_url(payload)
+        checkout_url = request.app.state.chaos_checkout_url
+        _authorize_target(user, payload.url, checkout_url)
+        await _check_url(payload, checkout_url)
 
     changes = payload.model_dump(mode="json", exclude_unset=True)
     async with database.begin() as connection:
@@ -243,7 +253,7 @@ async def _manual_check(
 ):
     async with database.connect() as connection:
         endpoint = await _owned_endpoint(connection, endpoint_id, user.id)
-    _authorize_target(user, endpoint.url)
+    _authorize_target(user, endpoint.url, request.app.state.chaos_checkout_url)
     try:
         return await request.app.state.probe_runner.run(endpoint_id)
     except ProbeUnavailable as exc:

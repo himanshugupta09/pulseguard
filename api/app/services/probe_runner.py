@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from starlette.background import BackgroundTasks
 from starlette.types import ASGIApp
 
+from ..core.config import CHAOS_CHECKOUT_URL
 from ..core.database import check_runs as _runs
 from ..core.database import endpoints as _endpoints
 from ..core.database import incidents as _incidents
@@ -84,6 +85,7 @@ class ProbeRunner:
         alert_dispatcher: AlertDispatcher | None = None,
         triage_transport: httpx.AsyncBaseTransport | None = None,
         chaos_app: ASGIApp | None = None,
+        checkout_url: str = CHAOS_CHECKOUT_URL,
     ) -> None:
         if not math.isfinite(timeout) or timeout <= 0 or max_body_bytes <= 0:
             raise ValueError(
@@ -96,6 +98,7 @@ class ProbeRunner:
         self._alerts = alert_dispatcher
         self._triage_transport = triage_transport
         self._chaos_app = chaos_app
+        self._checkout_url = checkout_url
 
     async def run(
         self,
@@ -199,6 +202,7 @@ class ProbeRunner:
                     timeout=self._timeout,
                     transport=self._transport,
                     chaos_app=self._chaos_app,
+                    checkout_url=self._checkout_url,
                 ) as response:
                     observed_status = response.status_code
                     if observed_status != reservation.expected_status:

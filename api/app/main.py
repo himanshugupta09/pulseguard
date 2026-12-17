@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from starlette.types import ASGIApp
 
-from .core.database import async_database_url
+from .core.config import async_database_url, chaos_checkout_url
 from .core.http import APIRequestLimits
 from .core.security import AuthRateLimits
 from .routers import alerts, auth, chaos, cron, endpoints, incidents, public_status
@@ -87,6 +87,9 @@ def create_app(
     application.state.cron_secret = (
         os.getenv("CRON_SECRET") if cron_secret is None else cron_secret
     )
+    application.state.chaos_checkout_url = chaos_checkout_url(
+        os.getenv("PUBLIC_BASE_URL")
+    )
     application.state.chaos_mode = "healthy"
     application.state.probe_transport = probe_transport
     application.state.triage_transport = triage_transport
@@ -101,6 +104,7 @@ def create_app(
             alert_dispatcher=dispatcher,
             triage_transport=triage_transport,
             chaos_app=application,
+            checkout_url=application.state.chaos_checkout_url,
         )
 
     @application.exception_handler(RequestValidationError)

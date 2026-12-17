@@ -23,7 +23,7 @@ from .core.database import utc_timestamp
 from .services.ai_triage import Provider, Severity
 from .services.alert_dispatcher import AlertEvent, ChannelType, DeliveryErrorCode
 from .services.contract_diff import MAX_CONTRACT_DEPTH
-from .services.url_guard import CHAOS_CHECKOUT_URL, validate_probe_url
+from .services.url_guard import is_chaos_checkout, validate_probe_url
 
 
 class RequestModel(BaseModel):
@@ -159,8 +159,8 @@ def validate_status_contract(status: int, contract: Any) -> None:
 class _EndpointRequest(RequestModel):
     url: EndpointURL | None = None
 
-    async def validate_url(self) -> None:
-        if self.url is not None and self.url != CHAOS_CHECKOUT_URL:
+    async def validate_url(self, checkout_url: str) -> None:
+        if self.url is not None and not is_chaos_checkout(self.url, checkout_url):
             async with asyncio.timeout(3):
                 await validate_probe_url(self.url)
 

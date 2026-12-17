@@ -8,8 +8,12 @@ from urllib.parse import urlsplit
 import httpx
 from starlette.types import ASGIApp
 
-CHAOS_CHECKOUT_PATH = "/api/v1/chaos/checkout"
-CHAOS_CHECKOUT_URL = f"http://pulseguard.localhost{CHAOS_CHECKOUT_PATH}"
+from ..core.config import CHAOS_CHECKOUT_URL, LEGACY_CHAOS_CHECKOUT_URL
+
+
+def is_chaos_checkout(url: str, checkout_url: str) -> bool:
+    return url == checkout_url or url == LEGACY_CHAOS_CHECKOUT_URL
+
 
 _IPV4_PROTOCOL_ASSIGNMENTS = ip_network("192.0.0.0/24")
 _GLOBAL_PROTOCOL_ANYCAST = {ip_address("192.0.0.9"), ip_address("192.0.0.10")}
@@ -128,17 +132,17 @@ async def open_guarded_response(
     json: dict | None = None,
     https_only: bool = False,
     chaos_app: ASGIApp | None = None,
+    checkout_url: str = CHAOS_CHECKOUT_URL,
 ):
     if (
         chaos_app is not None
         and method == "GET"
-        and url == CHAOS_CHECKOUT_URL
+        and is_chaos_checkout(url, checkout_url)
         and not https_only
     ):
         # The exact checkout URL is served in-process and can never open a socket.
-        target = ProbeTarget(
-            httpx.URL(url), "pulseguard.localhost", "pulseguard.localhost"
-        )
+        checkout = httpx.URL(url)
+        target = ProbeTarget(checkout, checkout.netloc.decode("ascii"), checkout.host)
         transport = httpx.ASGITransport(app=chaos_app)
         headers = None
     else:

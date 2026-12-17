@@ -1,0 +1,38 @@
+name: Scheduled probes
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pulseguard-cron-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      API_BASE_URL: ${{ secrets.API_BASE_URL }}
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+    steps:
+      - name: Run due probes
+        shell: bash
+        run: |
+          if [[ -z "$API_BASE_URL" || -z "$CRON_SECRET" ]]; then
+            echo "::notice::Scheduled probes skipped because API_BASE_URL or CRON_SECRET is missing."
+            exit 0
+          fi
+
+          status=$(curl --silent --show-error --connect-timeout 10 --max-time 180 \
+            --output /dev/null --write-out '%{http_code}' --request POST \
+            --header "X-Cron-Secret: $CRON_SECRET" \
+            "${API_BASE_URL%/}/api/v1/cron/run-due")
+          if [[ "$status" != "200" ]]; then
+            echo "::error::Scheduled probes returned HTTP $status."
+            exit 1
+          fi
+          echo "Scheduled probe request returned HTTP 200."

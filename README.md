@@ -76,18 +76,18 @@ The [CI workflow](.github/workflows/ci.yml) runs these checks in parallel on pus
 
 ### API container
 
-Build from the repository root using `docker build -t pulseguard-api ./api`. Supply `DATABASE_URL`, `JWT_SECRET`, `CRON_SECRET`, and `CORS_ORIGINS` at runtime through the provider's variables and secret store. Use independent, randomly generated secrets of at least 32 bytes. Set `CORS_ORIGINS` to the deployed web origin. The container applies Alembic migrations before starting Uvicorn. Start one instance for the initial migration before scaling replicas.
+Build from the repository root using `docker build -t pulseguard-api ./api`. Supply `DATABASE_URL`, `JWT_SECRET`, `CRON_SECRET`, and `CORS_ORIGINS` at runtime through the provider's variables and secret store. Use independent, randomly generated secrets of at least 32 bytes. Set `CORS_ORIGINS` to the deployed web origin, and set `PUBLIC_BASE_URL` to the deployed API origin for Chaos Lab links. The checkout probe runs in-process regardless of `PORT`. Managed PostgreSQL URLs using `postgres://` or `postgresql://` and `?sslmode=require` are accepted by both the API and Alembic. The container applies Alembic migrations before starting Uvicorn. Start one instance for the initial migration before scaling replicas.
 
 | Host | Settings |
 | --- | --- |
 | Northflank | Use `api/` as the build context and its Dockerfile. Set `PORT=8000` and expose HTTP on container port `8000`. [Northflank port configuration](https://northflank.com/docs/v1/application/network/configure-ports) |
 | Hugging Face Docker Spaces | Put the contents of `api/` at the Space repository root. Set `sdk: docker` and `app_port: 7860` in the Space's README metadata, set `PORT=7860` in its settings, and connect an external PostgreSQL database. [Docker Spaces setup](https://huggingface.co/docs/hub/spaces-sdks-docker) |
 
-Configure the scheduler to send `POST /api/v1/cron/run-due` with the server's `X-Cron-Secret` header. Keep that secret in the scheduler configuration.
+Set the GitHub Actions repository secrets `API_BASE_URL` and `CRON_SECRET` to enable the scheduled workflow. It sends `POST /api/v1/cron/run-due` every 30 minutes and also supports manual runs.
 
 ### Expo Web
 
-Set `EXPO_PUBLIC_API_URL` to the deployed HTTPS API origin before exporting. Serve `mobile/dist/` on a static host and rewrite browser routes such as `/endpoint/<id>` to `index.html`. Deploy the exported files together. [Expo Web output targets](https://docs.expo.dev/guides/publishing-websites/#output-targets)
+Set `EXPO_PUBLIC_API_URL` to the deployed HTTPS API origin before exporting. Use `mobile/` as the Vercel project root and `dist` as the output directory, or publish `mobile/dist/` on Cloudflare Pages. The checked-in Vercel rewrite and exported Cloudflare `_redirects` serve deep routes such as `/endpoint/<id>` and `/status/<slug>`. Deploy the exported files together. [Expo Web output targets](https://docs.expo.dev/guides/publishing-websites/#output-targets)
 
 ### Android releases
 
